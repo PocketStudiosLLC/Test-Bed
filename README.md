@@ -13,8 +13,9 @@ New in 2.0 ([`spec2.md`](spec2.md)):
   A phone it cannot bring back says why on its tile.
 - **Monitor mode** (the display button on a tile, or *Use as PC monitor* in the
   phone's helper): the phone becomes an extra Hyprland monitor. Tap to click, drag,
-  hold to right-click, two fingers to scroll; three fingers on the phone shows
-  **Exit**. If the phone drops, windows stay on its monitor for 30 s, and the picture
+  hold to right-click, two fingers to scroll. A bar along the top of the phone has
+  **Exit** (top left), left/right click for a tap, the keyboard, paste, and sending
+  and receiving files. If the phone drops, windows stay on its monitor for 30 s, and the picture
   returns when it does.
   - Needs Hyprland, Wireless Debugging Keeper 0.8 on the phone, and an ADB
     connection. Connections without ADB are refused because they are not encrypted.
@@ -60,7 +61,7 @@ Both PCs run Test Bed on the same local network.
 While the remote PC has the keyboard, every key goes to it, Super shortcuts
 included. Ctrl+Alt+Shift with **Q** releases (click the picture to take it back),
 **F** toggles fullscreen, **D** disconnects, **S** switches sides, **R**
-reconnects, and **1–9** switch monitors. The remote PC's sound is muted at
+reconnects, **W** floats the window in front, and **1–9** switch monitors. The remote PC's sound is muted at
 first; the speaker button next to **Switch sides** plays it on this PC.
 
 If the keyboard or mouse stops reaching the PC, the reconnect button (↻) drops
@@ -74,6 +75,19 @@ to this PC's Downloads, or to the folder picked with **Change…** at the bottom
 of the dialog, which is remembered. The camera button saves
 what the PC's screen shows now as a PNG in Pictures/Screenshots. The PC shows a notification
 for each file taken. The PC needs a Test Bed newer than 2.5 to share its files.
+
+**Float** takes the window in front on the PC (PowerShell full screen, say)
+and shows it in a window of its own on this PC, which tiles beside your other
+apps on Hyprland. The PC streams just that window, so it stays live while the
+PC tab shows something else there. Keys and clicks in the float window bring
+that window to the front on the PC. Using the PC tab again puts back the
+window that was in front before. Hyprland's shortcuts stay with this PC in
+the float window. Its toolbar has Fullscreen, a camera button that saves
+just that window as a PNG in Pictures/Screenshots, and Close, which stops the
+stream (as closing the window does). Pressing **Float** again floats
+whatever is in front then instead. Floating needs a Test Bed newer than 2.5.3
+on the PC: Hyprland there, or Windows 10 1903 or later (a minimised window
+isn't captured until it's restored).
 
 **Switch sides** flips control: the PC you're viewing then controls this one.
 Test Bed shares this PC if it wasn't already, the two PCs trust each other over

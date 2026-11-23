@@ -21,8 +21,11 @@ without ADB at all:
   It never touches Wi-Fi you switched off yourself.
 - A silent notification shows what it is doing, with a **Pause** button.
 - **PC monitor** (0.8): *Use as PC monitor* here or in the notification makes this
-  phone a monitor for Test Bed's PC. Tap the screen with three fingers for
-  **Exit**. The Wi-Fi watchdog reacts after 20 s while this is on. It works only
+  phone a monitor for Test Bed's PC. The bar along the top has **Exit** (top
+  left), **Tap: Left/Right click**, **Keyboard**, **Paste** (types the phone's
+  clipboard on the PC), **Send file** (to the PC's Downloads) and **Receive
+  files** (0.11.2; files need Test Bed 2.5.4 or newer on the PC). The Wi-Fi
+  watchdog reacts after 20 s while this is on. It works only
   through wireless debugging or `adb tcpip`, over a socket only adb's shell may open.
 - **Finding this phone** (0.8, can be switched off): answers Test Bed's
   Reconnect search on TCP port 27193 with a random id, its version and its wireless
@@ -62,11 +65,13 @@ On the PC's screen:
 The bar along the top works like the one in Test Bed on a PC. It shows the PC's
 name, a numbered button for each monitor when there are several (the one shown
 is blue; tap another to switch), and the latency, frame rate and size of the
-picture. Then come these buttons (swipe the row sideways if they don't all fit):
+picture. **✕ Exit** at the top left disconnects. Then come these buttons
+(swipe the row sideways if they don't all fit):
 
 - **Tap: Left click / Right click** chooses what a tap does.
 - **Keyboard** opens the phone's keyboard (tap again to close it); what you
   type goes to the PC.
+- **Paste** pastes the phone's clipboard on the PC (Ctrl+V).
 - **Send file** sends files from the phone to the PC's Downloads folder.
 - **Receive files** browses the PC's folders: tick files and **Receive** copies
   them to the phone's Downloads.

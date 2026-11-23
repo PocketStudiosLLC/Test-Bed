@@ -54,10 +54,10 @@ import java.util.Set;
  * screen: tap to click, hold for a right click, drag to drag, two fingers to
  * scroll (a two-finger tap right-clicks too). A bar along the top, like the
  * one on Test Bed for PCs, shows the PC's name, its monitors and how the
- * stream is doing, and has: what a tap does, the keyboard (which types on the
- * PC, with a row of PC keys above it), sending and receiving files, a
- * screenshot, Task Manager (Windows), sound, reconnecting, hiding the bar,
- * and disconnecting. The clipboard is shared both ways while it is open.
+ * stream is doing, and has: Exit (at the top left), what a tap does, the
+ * keyboard (which types on the PC, with a row of PC keys above it), paste,
+ * sending and receiving files, a screenshot, Task Manager (Windows), sound,
+ * reconnecting and hiding the bar. The clipboard is shared both ways while it is open.
  */
 public final class RemoteActivity extends Activity {
     static final String EXTRA_FINGERPRINT = "fingerprint";
@@ -84,7 +84,7 @@ public final class RemoteActivity extends Activity {
     private HorizontalScrollView strip;
     private LinearLayout bar, monitorsRow;
     private TextView titleView, statsView, transferView;
-    private Button clickButton, keyboardButton, sendButton, receiveButton, screenshotButton, taskManagerButton,
+    private Button clickButton, keyboardButton, pasteButton, sendButton, receiveButton, screenshotButton, taskManagerButton,
             soundButton, reconnectButton, showBarButton;
     /** The bar is hidden for a bigger picture; a small button brings it back. */
     private boolean barHidden;
@@ -535,6 +535,14 @@ public final class RemoteActivity extends Activity {
         // Touches between the buttons don't reach the PC.
         bar.setClickable(true);
 
+        Button exit = stripButton("✕ Exit");
+        Ui.style(exit, Ui.Kind.DESTRUCTIVE);
+        exit.setContentDescription("Disconnect from " + pcName);
+        exit.setOnClickListener(v -> finish());
+        LinearLayout.LayoutParams elp = stripParams();
+        elp.setMarginEnd(dp(10));
+        bar.addView(exit, elp);
+
         titleView = new TextView(this);
         titleView.setText(pcName);
         titleView.setTextColor(Color.WHITE);
@@ -585,6 +593,8 @@ public final class RemoteActivity extends Activity {
         });
         actions.addView(keyboardButton, stripParams());
 
+        pasteButton = action(actions, "Paste", "Paste this phone's clipboard on " + pcName, this::paste);
+
         sendButton = action(actions, "Send file", "Send files from this phone to the Downloads folder on " + pcName,
                 this::chooseFiles);
         receiveButton = action(actions, "Receive files", "Copy files from " + pcName + " to this phone's Downloads",
@@ -622,14 +632,6 @@ public final class RemoteActivity extends Activity {
         bar.addView(scroller, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        Button disconnect = Ui.circle(this, "✕", Ui.Kind.FLAT);
-        disconnect.setContentDescription("Disconnect");
-        disconnect.setOnClickListener(v -> finish());
-        LinearLayout.LayoutParams dlp = stripParams();
-        dlp.setMarginStart(dp(4));
-        dlp.setMarginEnd(0);
-        bar.addView(disconnect, dlp);
-
         renderMonitors();
         setConnected(false);
         return bar;
@@ -662,7 +664,7 @@ public final class RemoteActivity extends Activity {
     /** Buttons that need the PC follow the connection. */
     private void setConnected(boolean on) {
         connected = on;
-        for (Button b : new Button[] {sendButton, receiveButton, screenshotButton, taskManagerButton}) {
+        for (Button b : new Button[] {pasteButton, sendButton, receiveButton, screenshotButton, taskManagerButton}) {
             if (b == null) continue;
             b.setEnabled(on);
         }

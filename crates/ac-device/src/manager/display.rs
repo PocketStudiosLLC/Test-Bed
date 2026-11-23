@@ -269,10 +269,23 @@ async fn run_link(
         }
     });
     let mut ping = tokio::time::interval(PING_EVERY);
+    let mut files = super::display_files::Files::default();
+    let (take_tx, mut take_rx) = mpsc::channel(super::display_files::QUEUE);
     let result = loop {
         tokio::select! {
             message = in_rx.recv() => match message {
-                Some(Ok(v)) => match protocol::parse_message(&v) {
+                Some(Ok(v)) => if let Some(replies) = files.handle(&v, &take_tx).await {
+                    let mut failed = None;
+                    for r in replies {
+                        if let Err(e) = writer.write_all(&protocol::encode_json(&r)).await {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                    if let Some(e) = failed {
+                        break Err(e);
+                    }
+                } else { match protocol::parse_message(&v) {
                     FromPhone::Touch(t) => {
                         if let Some(s) = direct.touch.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             let _ = s.send(t);
@@ -300,10 +313,15 @@ async fn run_link(
                         }
                     }
                     _ => {}
-                },
+                }},
                 Some(Err(e)) => break Err(e),
                 None => break Ok(()),
             },
+            Some(chunk) = take_rx.recv() => {
+                if let Err(e) = writer.write_all(&protocol::encode_json(&chunk)).await {
+                    break Err(e);
+                }
+            }
             command = commands.recv() => match command {
                 Some(v) => {
                     if let Err(e) = writer.write_all(&protocol::encode_json(&v)).await {
@@ -586,7 +604,7 @@ impl Manager {
                     Err(e) => return drop(tx.send(fail(e.to_string(), false))),
                 }
             }
-            let _ = link_tx.send(json!({ "op": "start", "portrait": portrait, "view_only": view_only }));
+            let _ = link_tx.send(json!({ "op": "start", "portrait": portrait, "view_only": view_only, "files": true }));
             // Over ADB because Android lets the shell open a screen at any time,
             // while the helper may not while it is in the background. The manifest
             // limits this screen to the shell through the DUMP permission.

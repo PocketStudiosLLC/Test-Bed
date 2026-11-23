@@ -412,7 +412,7 @@ async fn answer_fetch(mut send: SendStream, req: FetchRequest) -> Result<Served>
 
 /// `dir` (home if empty) and, if given, its child `name`, which must be a
 /// plain name.
-fn resolve(dir: &str, name: Option<&str>) -> Result<PathBuf> {
+pub fn resolve(dir: &str, name: Option<&str>) -> Result<PathBuf> {
     let base = if dir.is_empty() { home_dir() } else { PathBuf::from(dir) };
     if !base.is_absolute() {
         bail!("{dir} isn't a full path");
@@ -428,7 +428,7 @@ fn home_dir() -> PathBuf {
     directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn list_dir(dir: &str, name: Option<&str>) -> Result<Listing> {
+pub fn list_dir(dir: &str, name: Option<&str>) -> Result<Listing> {
     let path = resolve(dir, name)?;
     let read = std::fs::read_dir(&path).with_context(|| format!("can't open {}", path.display()))?;
     let mut entries: Vec<DirEntry> = read

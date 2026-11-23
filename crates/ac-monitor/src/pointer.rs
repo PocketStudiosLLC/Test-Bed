@@ -104,7 +104,7 @@ pub fn spawn(output: &str) -> Result<std::sync::mpsc::Sender<TouchEvent>> {
             }
         };
         let mut mapper = TouchMapper::default();
-        let release = TouchEvent { action: TouchAction::Cancel, time_ms: 0, points: Vec::new() };
+        let release = TouchEvent { action: TouchAction::Cancel, time_ms: 0, points: Vec::new(), right: false };
         let events = rx.iter().chain(std::iter::once(release));
         for event in events {
             for action in mapper.handle(&event) {

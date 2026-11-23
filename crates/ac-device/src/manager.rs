@@ -129,6 +129,7 @@ impl ManagerHandle {
 
 mod automation;
 pub mod display;
+mod display_files;
 mod games;
 pub mod reconnect;
 

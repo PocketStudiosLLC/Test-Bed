@@ -32,10 +32,13 @@ pub struct TouchEvent {
     pub action: TouchAction,
     pub time_ms: u64,
     pub points: Vec<Point>,
+    /// The phone's bar is set to right click: a tap right-clicks (and a long
+    /// press left-clicks).
+    pub right: bool,
 }
 
 impl TouchEvent {
-    /// `{"a":"down","t":123,"p":[[id,x,y],...]}` from `MonitorActivity`.
+    /// `{"a":"down","t":123,"p":[[id,x,y],...],"right":false}` from `MonitorActivity`.
     pub fn from_json(v: &Value) -> Option<Self> {
         let action = match v.get("a")?.as_str()? {
             "down" => TouchAction::Down,
@@ -54,7 +57,8 @@ impl TouchEvent {
                 Some(Point { id: p.first()?.as_u64()? as u32, x: p.get(1)?.as_f64()?, y: p.get(2)?.as_f64()? })
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Self { action, time_ms: v.get("t")?.as_u64()?, points })
+        let right = v.get("right").and_then(Value::as_bool).unwrap_or(false);
+        Some(Self { action, time_ms: v.get("t")?.as_u64()?, points, right })
     }
 }
 
@@ -77,7 +81,7 @@ pub enum PointerAction {
 enum Gesture {
     Idle,
     /// One finger down, not yet a click or a drag.
-    Pressed { x: f64, y: f64, since_ms: u64 },
+    Pressed { x: f64, y: f64, since_ms: u64, right: bool },
     Dragging,
     Scrolling { y: f64 },
     /// More fingers came and went: ignore until all are up.
@@ -120,7 +124,7 @@ impl TouchMapper {
             (G::Idle, T::Down) => {
                 let Some(p) = first else { return Vec::new() };
                 let (x, y) = clamp(p);
-                self.gesture = G::Pressed { x, y, since_ms: ev.time_ms };
+                self.gesture = G::Pressed { x, y, since_ms: ev.time_ms, right: ev.right };
                 vec![A::Move { x, y }]
             }
             // A second finger: this is a scroll, not a press.
@@ -137,9 +141,10 @@ impl TouchMapper {
                 self.gesture = G::Dragging;
                 vec![A::Button { button: Button::Left, pressed: true }, A::Move { x: nx, y: ny }]
             }
-            (G::Pressed { since_ms, .. }, T::Up) => {
+            (G::Pressed { since_ms, right, .. }, T::Up) => {
                 self.gesture = G::Idle;
-                let button = if ev.time_ms.saturating_sub(since_ms) >= LONG_PRESS_MS { Button::Right } else { Button::Left };
+                let long = ev.time_ms.saturating_sub(since_ms) >= LONG_PRESS_MS;
+                let button = if long != right { Button::Right } else { Button::Left };
                 vec![A::Button { button, pressed: true }, A::Button { button, pressed: false }]
             }
             (G::Dragging, T::Move) => {
@@ -180,6 +185,7 @@ mod tests {
             action,
             time_ms: t,
             points: pts.iter().enumerate().map(|(i, &(x, y))| Point { id: i as u32, x, y }).collect(),
+            right: false,
         }
     }
 
@@ -208,6 +214,18 @@ mod tests {
         let got = m.handle(&ev(TouchAction::Up, 700, &[(0.5, 0.5)]));
         assert_eq!(got[0], PointerAction::Button { button: Button::Right, pressed: true });
         assert_eq!(got[1], PointerAction::Button { button: Button::Right, pressed: false });
+    }
+
+    #[test]
+    fn right_click_mode_swaps_tap_and_long_press() {
+        let mut m = TouchMapper::default();
+        let mut down = ev(TouchAction::Down, 0, &[(0.5, 0.5)]);
+        down.right = true;
+        m.handle(&down);
+        let got = m.handle(&ev(TouchAction::Up, 100, &[(0.5, 0.5)]));
+        assert_eq!(got[0], PointerAction::Button { button: Button::Right, pressed: true });
+        m.handle(&down);
+        assert_eq!(m.handle(&ev(TouchAction::Up, 700, &[(0.5, 0.5)])), vec![LEFT_DOWN, LEFT_UP]);
     }
 
     #[test]
