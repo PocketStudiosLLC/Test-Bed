@@ -177,10 +177,15 @@ impl Injector {
     /// layout box is the virtual desktop, which `MOUSEEVENTF_VIRTUALDESK`
     /// spreads 0..65535 across, like uinput's absolute axes.
     pub fn motion_abs(&mut self, seq: u32, x: f32, y: f32) -> Result<()> {
+        let Some(t) = self.target else { return Ok(()) };
+        self.motion_abs_in(seq, x, y, t)
+    }
+
+    /// Absolute motion, normalised 0..1 within `t` (a floated window).
+    pub fn motion_abs_in(&mut self, seq: u32, x: f32, y: f32, t: Target) -> Result<()> {
         if !self.accept_seq(seq) {
             return Ok(());
         }
-        let Some(t) = self.target else { return Ok(()) };
         let (ax, ay) = map_abs(&t, x, y);
         send(&[mouse_input(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)])
     }

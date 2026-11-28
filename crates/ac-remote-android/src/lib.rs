@@ -148,7 +148,7 @@ fn encode(ev: NetEvent) -> Option<Vec<u8>> {
             b
         }
         NetEvent::Connecting { attempt } => status(json!({ "t": "connecting", "attempt": attempt })),
-        NetEvent::Connected { host_name, mut monitors, host_os } => {
+        NetEvent::Connected { host_name, mut monitors, host_os, .. } => {
             // Numbered in reading order, as on the PC viewer.
             monitors.sort_by_key(|m| (m.y, m.x));
             let monitors: Vec<Value> =

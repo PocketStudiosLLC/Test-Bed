@@ -1,6 +1,8 @@
 //! H.264 encoding with FFmpeg: the graphics card's encoder when there is one
 //! (NVENC; on Windows also Intel Quick Sync and Media Foundation), x264 on
-//! the processor as a fallback. Every setting favours latency over quality.
+//! the processor as a fallback. Every setting favours latency over quality,
+//! except in sharp-text mode ([`Params::sharp`]), which trades a little
+//! latency and smoothness for legible text over slow links.
 
 use anyhow::{anyhow, bail, Context, Result};
 use ffmpeg_next as ff;
@@ -26,6 +28,12 @@ impl Kind {
 /// The cap for processor encoding.
 pub const CPU_MAX_HEIGHT: u32 = 720;
 pub const CPU_MAX_FPS: u32 = 30;
+/// Sharp text: at most this frame rate, so each frame gets more bits.
+pub const SHARP_MAX_FPS: u32 = 30;
+/// Sharp text on the processor: a bigger picture at fewer frames, about
+/// the same work as 720p30.
+pub const SHARP_CPU_MAX_HEIGHT: u32 = 1080;
+pub const SHARP_CPU_MAX_FPS: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
@@ -36,6 +44,10 @@ pub struct Params {
     pub out_h: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// Encode for legible text: slower presets, variable bitrate under the
+    /// same cap, and a rate buffer of about half a second instead of two
+    /// frames, so a page of text arrives sharp in one go.
+    pub sharp: bool,
 }
 
 pub struct Encoded {
@@ -112,16 +124,18 @@ impl Encoder {
         enc.set_format(enc_fmt);
         enc.set_time_base((1, 1_000_000));
         enc.set_frame_rate(Some((p.fps as i32, 1)));
-        enc.set_bit_rate(p.bitrate_kbps as usize * 1000);
-        enc.set_max_bit_rate(p.bitrate_kbps as usize * 1000);
+        let bps = p.bitrate_kbps as i64 * 1000;
+        enc.set_bit_rate(bps as usize);
+        enc.set_max_bit_rate(bps as usize);
         enc.set_max_b_frames(0);
         // Long GOP; NVENC uses it as the intra-refresh period.
         enc.set_gop(p.fps.max(1) * 2);
         unsafe {
             let ctx = enc.as_mut_ptr();
             // VBV of ~2 frames: no frame can take much longer than a frame
-            // interval to transmit.
-            (*ctx).rc_buffer_size = ((p.bitrate_kbps as i64 * 1000 * 2) / p.fps.max(1) as i64) as i32;
+            // interval to transmit. Sharp text: ~0.5 s, so a screen of new
+            // text isn't starved; the average stays under the cap.
+            (*ctx).rc_buffer_size = if p.sharp { bps / 2 } else { bps * 2 / p.fps.max(1) as i64 } as i32;
             (*ctx).flags |= ff::ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
             (*ctx).color_range = ff::ffi::AVColorRange::AVCOL_RANGE_MPEG;
             (*ctx).colorspace = ff::ffi::AVColorSpace::AVCOL_SPC_BT709;
@@ -131,10 +145,16 @@ impl Encoder {
         let mut opts = ff::Dictionary::new();
         match kind {
             Kind::Nvenc => {
-                opts.set("preset", "p1");
-                opts.set("tune", "ull");
+                if p.sharp {
+                    opts.set("preset", "p4");
+                    opts.set("tune", "ll");
+                    opts.set("rc", "vbr");
+                } else {
+                    opts.set("preset", "p1");
+                    opts.set("tune", "ull");
+                    opts.set("rc", "cbr");
+                }
                 opts.set("zerolatency", "1");
-                opts.set("rc", "cbr");
                 opts.set("delay", "0");
                 opts.set("rc-lookahead", "0");
                 opts.set("no-scenecut", "1");
@@ -145,19 +165,21 @@ impl Encoder {
                 opts.set("slices", "4");
             }
             Kind::Qsv => {
-                opts.set("preset", "veryfast");
+                opts.set("preset", if p.sharp { "medium" } else { "veryfast" });
                 opts.set("async_depth", "1");
                 opts.set("look_ahead", "0");
                 opts.set("forced_idr", "1");
-                opts.set("low_delay_brc", "1");
+                // Low-delay rate control caps every frame near the average.
+                opts.set("low_delay_brc", if p.sharp { "0" } else { "1" });
             }
             Kind::Mf => {
                 opts.set("hw_encoding", "1");
-                opts.set("rate_control", "cbr");
+                // Peak-constrained VBR: bits go where the picture changed.
+                opts.set("rate_control", if p.sharp { "pc_vbr" } else { "cbr" });
                 opts.set("scenario", "display_remoting");
             }
             Kind::X264 => {
-                opts.set("preset", "ultrafast");
+                opts.set("preset", if p.sharp { "superfast" } else { "ultrafast" });
                 opts.set("tune", "zerolatency");
                 opts.set("x264-params", "intra-refresh=1:sliced-threads=1:sync-lookahead=0:rc-lookahead=0");
             }
@@ -172,14 +194,16 @@ impl Encoder {
                 enc_fmt,
                 p.out_w,
                 p.out_h,
-                ff::software::scaling::Flags::FAST_BILINEAR,
+                // Bicubic keeps small text crisper when the picture is scaled.
+                if p.sharp { ff::software::scaling::Flags::BICUBIC } else { ff::software::scaling::Flags::FAST_BILINEAR },
             )?)
         } else {
             None
         };
         tracing::info!(
-            "encoder {name}: {}x{} -> {}x{} {:?}->{:?} @{}fps {}kbps",
-            p.src_w, p.src_h, p.out_w, p.out_h, p.src_fmt, enc_fmt, p.fps, p.bitrate_kbps
+            "encoder {name}: {}x{} -> {}x{} {:?}->{:?} @{}fps {}kbps{}",
+            p.src_w, p.src_h, p.out_w, p.out_h, p.src_fmt, enc_fmt, p.fps, p.bitrate_kbps,
+            if p.sharp { " (sharp text)" } else { "" }
         );
         Ok(Self { params: p, kind, enc, frame, scaler, packet: ff::Packet::empty(), next_pts: 0 })
     }
@@ -267,30 +291,33 @@ mod tests {
         assert_eq!(output_size(2560, 1080, Some(901)), (2134, 900));
     }
 
-    /// Encodes a synthetic gradient with whichever encoder is available.
+    /// Encodes a synthetic gradient with whichever encoder is available, in
+    /// both modes.
     #[test]
     fn encodes_frames() {
         init();
-        let (w, h) = (640u32, 360u32);
-        let p = Params { src_w: w, src_h: h, src_fmt: Pixel::BGRZ, out_w: w, out_h: h, fps: 60, bitrate_kbps: 4000 };
-        let mut enc = Encoder::new(p, "auto").expect("encoder");
-        let stride = w as usize * 4;
-        let mut img = vec![0u8; stride * h as usize];
-        let mut total = 0;
-        let mut first_key = None;
-        for i in 0..10 {
-            for (j, px) in img.chunks_mut(4).enumerate() {
-                px[0] = (j % w as usize) as u8;
-                px[1] = (i * 20) as u8;
-                px[2] = (j / w as usize) as u8;
+        for sharp in [false, true] {
+            let (w, h) = (640u32, 360u32);
+            let p = Params { src_w: w, src_h: h, src_fmt: Pixel::BGRZ, out_w: w, out_h: h, fps: 60, bitrate_kbps: 4000, sharp };
+            let mut enc = Encoder::new(p, "auto").expect("encoder");
+            let stride = w as usize * 4;
+            let mut img = vec![0u8; stride * h as usize];
+            let mut total = 0;
+            let mut first_key = None;
+            for i in 0..10 {
+                for (j, px) in img.chunks_mut(4).enumerate() {
+                    px[0] = (j % w as usize) as u8;
+                    px[1] = (i * 20) as u8;
+                    px[2] = (j / w as usize) as u8;
+                }
+                let out = enc.encode(&img, stride, false, i * 16_666, i == 0).unwrap();
+                if first_key.is_none() {
+                    first_key = out.first().map(|e| e.keyframe);
+                }
+                total += out.len();
             }
-            let out = enc.encode(&img, stride, false, i * 16_666, i == 0).unwrap();
-            if first_key.is_none() {
-                first_key = out.first().map(|e| e.keyframe);
-            }
-            total += out.len();
+            assert_eq!(first_key, Some(true), "sharp {sharp}");
+            assert!(total >= 9, "zero-latency encoder should emit ~1 packet per frame, got {total} (sharp {sharp})");
         }
-        assert_eq!(first_key, Some(true));
-        assert!(total >= 9, "zero-latency encoder should emit ~1 packet per frame, got {total}");
     }
 }

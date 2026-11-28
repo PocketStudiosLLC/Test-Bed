@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use crate::identity::Identity;
 use crate::net::Conn;
-use crate::proto::{read_msg, read_msg_extra, write_msg, ClientMsg, ClipMsg, HostExtras, HostMsg, Listing, MonitorInfo, Motion, StreamSettings};
+use crate::proto::{read_msg, read_msg_rest, write_msg, ClientMsg, ClipMsg, HostMsg, Listing, MonitorInfo, Motion, StreamSettings, DG_VIDEO_FLOAT};
 use crate::transport::{self, ALPN_SESSION};
 use crate::trust::{KnownHost, KnownHosts};
 use crate::video::{FrameMeta, Reassembler};
@@ -31,10 +31,18 @@ const STALE_PARTIAL: Duration = Duration::from_millis(60);
 /// Events from the network side to the viewer.
 pub enum NetEvent {
     Connecting { attempt: u32 },
-    /// `host_os` is `std::env::consts::OS` on the host, if it said.
-    Connected { host_name: String, monitors: Vec<MonitorInfo>, host_os: Option<String> },
+    /// `host_os` is `std::env::consts::OS` on the host, if it said;
+    /// `float_window`, whether it can stream a window by itself;
+    /// `sharp_text`, whether it takes [`ClientMsg::SharpText`].
+    Connected { host_name: String, monitors: Vec<MonitorInfo>, host_os: Option<String>, float_window: bool, sharp_text: bool },
     Stream { monitor: String, width: u32, height: u32, fps: u32 },
     Frame { meta: FrameMeta, data: Vec<u8> },
+    /// A frame of the floated window ([`ClientMsg::Float`]).
+    FloatFrame { meta: FrameMeta, data: Vec<u8> },
+    /// The floated window's stream (re)started at this size.
+    Floating { window: u64, title: String, width: u32, height: u32 },
+    /// The floated window's stream ended, or never started (`window` 0): why.
+    FloatEnded { window: u64, text: String },
     /// One Opus packet of desktop audio.
     Audio { seq: u32, data: Vec<u8> },
     /// Latest clock sync: RTT and host-minus-client clock offset.
@@ -358,10 +366,17 @@ async fn run_session(
     let internet = matches!(conn, Conn::Internet(_)) && !host.internet;
     let hello = ClientMsg::Hello { version: crate::PROTOCOL_VERSION, client_name: client_name.into(), settings: away_settings(settings, internet) };
     write_msg(&mut send, &hello).await?;
-    let welcome = read_msg_extra::<HostMsg, HostExtras>(&mut recv);
+    let welcome = read_msg_rest::<HostMsg>(&mut recv);
     match tokio::time::timeout(Duration::from_secs(3), welcome).await.map_err(|_| anyhow!("host did not answer"))?? {
-        Some((HostMsg::Welcome { host_name, monitors, .. }, extras)) => {
-            events(NetEvent::Connected { host_name, monitors, host_os: extras.map(|e| e.os) })
+        Some((HostMsg::Welcome { host_name, monitors, .. }, rest)) => {
+            let (extras, features) = crate::proto::decode_welcome_extras(&rest);
+            events(NetEvent::Connected {
+                host_name,
+                monitors,
+                host_os: extras.map(|e| e.os),
+                float_window: features.float_window,
+                sharp_text: features.sharp_text,
+            })
         }
         Some((HostMsg::Error { text }, _)) => return Ok(Ended::Fatal(text)),
         other => bail!("unexpected reply {other:?}"),
@@ -431,6 +446,8 @@ async fn run_session(
                     HostMsg::Welcome { .. } => {}
                     HostMsg::SwitchReady { client_name, client_fingerprint } => events(NetEvent::SwitchReady { client_name, client_fingerprint }),
                     HostMsg::SwitchRefused { text } => events(NetEvent::SwitchRefused(text)),
+                    HostMsg::Floating { window, title, width, height } => events(NetEvent::Floating { window, title, width, height }),
+                    HostMsg::FloatEnded { window, text } => events(NetEvent::FloatEnded { window, text }),
                 }
             }
             anyhow::Ok(Ended::Retry("host closed the session".into()))
@@ -444,6 +461,8 @@ async fn run_session(
         let req_tx = req_tx.clone();
         async move {
             let mut ra = Reassembler::new();
+            // The floated window: lost frames there are made up by keyframes too.
+            let mut float = Reassembler::tagged(DG_VIDEO_FLOAT);
             let mut last_fragment = Instant::now();
             let mut last_key_req = Instant::now() - KEYFRAME_MIN_INTERVAL;
             let request_key = |last: &mut Instant| {
@@ -456,6 +475,10 @@ async fn run_session(
                 let d = match tokio::time::timeout(STALE_PARTIAL, conn.read_datagram()).await {
                     Ok(d) => d?,
                     Err(_) => {
+                        if float.pending() && last_fragment.elapsed() >= STALE_PARTIAL {
+                            float.drop_pending();
+                            request_key(&mut last_key_req);
+                        }
                         if ra.pending() && last_fragment.elapsed() >= STALE_PARTIAL {
                             ra.drop_pending();
                             events(NetEvent::FramesDropped(1));
@@ -469,6 +492,16 @@ async fn run_session(
                     continue;
                 }
                 last_fragment = Instant::now();
+                if d.first() == Some(&DG_VIDEO_FLOAT) {
+                    let p = float.push(&d);
+                    if p.dropped > 0 {
+                        request_key(&mut last_key_req);
+                    }
+                    if let Some((meta, data)) = p.frame {
+                        events(NetEvent::FloatFrame { meta, data });
+                    }
+                    continue;
+                }
                 let p = ra.push(&d);
                 if p.dropped > 0 {
                     events(NetEvent::FramesDropped(p.dropped));

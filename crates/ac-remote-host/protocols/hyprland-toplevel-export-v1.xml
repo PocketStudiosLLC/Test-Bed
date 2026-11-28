@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  hyprland-toplevel-export-v1, from hyprwm/hyprland-protocols (BSD-3-Clause,
+  Copyright © 2022 Vaxry). Trimmed for Test Bed: the version-2 request that
+  takes a wlr foreign-toplevel handle is left out, and only version 1 is
+  bound. Requests and events keep the upstream order (their opcodes).
+-->
+<protocol name="hyprland_toplevel_export_v1">
+  <interface name="hyprland_toplevel_export_manager_v1" version="1">
+    <description summary="manager to inform clients and begin capturing">
+      This object is a manager which offers requests to start capturing from a
+      source.
+    </description>
+
+    <request name="capture_toplevel">
+      <description summary="capture a toplevel">
+        Capture the next frame of the window with this handle (the lower 32
+        bits of its address, as hyprctl prints it).
+      </description>
+      <arg name="frame" type="new_id" interface="hyprland_toplevel_export_frame_v1"/>
+      <arg name="overlay_cursor" type="int" summary="composite cursor onto the frame"/>
+      <arg name="handle" type="uint" summary="the handle of the toplevel (window) to be captured"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        All objects created by the manager will still remain valid, until their
+        appropriate destroy request has been called.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="hyprland_toplevel_export_frame_v1" version="1">
+    <description summary="a frame ready for copy">
+      This object represents a single frame.
+    </description>
+
+    <enum name="error">
+      <entry name="already_used" value="0" summary="the object has already been used to copy a wl_buffer"/>
+      <entry name="invalid_buffer" value="1" summary="buffer attributes are invalid"/>
+    </enum>
+
+    <enum name="flags" bitfield="true">
+      <entry name="y_invert" value="1" summary="contents are y-inverted"/>
+    </enum>
+
+    <event name="buffer">
+      <description summary="wl_shm buffer information"/>
+      <arg name="format" type="uint" enum="wl_shm.format" summary="buffer format"/>
+      <arg name="width" type="uint" summary="buffer width"/>
+      <arg name="height" type="uint" summary="buffer height"/>
+      <arg name="stride" type="uint" summary="buffer stride"/>
+    </event>
+
+    <event name="damage">
+      <description summary="carries the coordinates of the damaged region"/>
+      <arg name="x" type="uint" summary="damaged x coordinates"/>
+      <arg name="y" type="uint" summary="damaged y coordinates"/>
+      <arg name="width" type="uint" summary="current width"/>
+      <arg name="height" type="uint" summary="current height"/>
+    </event>
+
+    <event name="flags">
+      <description summary="frame flags"/>
+      <arg name="flags" type="uint" enum="flags" summary="frame flags"/>
+    </event>
+
+    <event name="ready">
+      <description summary="indicates frame is available for reading"/>
+      <arg name="tv_sec_hi" type="uint" summary="high 32 bits of the seconds part of the timestamp"/>
+      <arg name="tv_sec_lo" type="uint" summary="low 32 bits of the seconds part of the timestamp"/>
+      <arg name="tv_nsec" type="uint" summary="nanoseconds part of the timestamp"/>
+    </event>
+
+    <event name="failed">
+      <description summary="frame copy failed"/>
+    </event>
+
+    <event name="linux_dmabuf">
+      <description summary="linux-dmabuf buffer information"/>
+      <arg name="format" type="uint" summary="fourcc pixel format"/>
+      <arg name="width" type="uint" summary="buffer width"/>
+      <arg name="height" type="uint" summary="buffer height"/>
+    </event>
+
+    <event name="buffer_done">
+      <description summary="all buffer types reported"/>
+    </event>
+
+    <request name="copy">
+      <description summary="copy the frame">
+        Copy the frame to the supplied buffer. With ignore_damage 0, the copy
+        waits until the window is damaged.
+      </description>
+      <arg name="buffer" type="object" interface="wl_buffer" summary="buffer to copy to"/>
+      <arg name="ignore_damage" type="int" summary="if a screencopy should be done regardless of damage"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="delete this object, used or not"/>
+    </request>
+  </interface>
+</protocol>

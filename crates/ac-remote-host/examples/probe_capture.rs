@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
                 let f = cap.ready(done).unwrap();
                 let e = enc.get_or_insert_with(|| {
                     let (w, h) = encoder::output_size(f.info.width, f.info.height, None);
-                    Encoder::new(Params { src_w: f.info.width, src_h: f.info.height, src_fmt: f.info.pixel(), out_w: w, out_h: h, fps: 60, bitrate_kbps: 15000 }, "auto").unwrap()
+                    Encoder::new(Params { src_w: f.info.width, src_h: f.info.height, src_fmt: f.info.pixel(), out_w: w, out_h: h, fps: 60, bitrate_kbps: 15000, sharp: false }, "auto").unwrap()
                 });
                 let t = Instant::now();
                 let out = e.encode(f.data, f.info.stride as usize, f.y_invert, ac_remote::clock::now_us() as i64, n == 0)?;

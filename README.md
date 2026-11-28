@@ -89,6 +89,15 @@ whatever is in front then instead. Floating needs a Test Bed newer than 2.5.3
 on the PC: Hyprland there, or Windows 10 1903 or later (a minimised window
 isn't captured until it's restored).
 
+**Sharp text** encodes for legible text over speed: at most 30 fps, a slower
+encoder preset and room for a full screen of new text in one go, at a little
+more delay. It's on by itself when the PC is reached over the internet, off on
+the local network; clicking it sets it for that viewer from then on. It applies
+to a floated window too, and needs a Test Bed newer than 2.5.4 on the PC. Over
+the internet a PC paired on the local network streams at 8 Mbps unless
+`client.toml` asks for more (`bitrate_kbps = 20000`, say); `resolution` and
+`fps` there apply to every PC this one views.
+
 **Switch sides** flips control: the PC you're viewing then controls this one.
 Test Bed shares this PC if it wasn't already, the two PCs trust each other over
 the connection that's already paired (no second code), and the other PC's

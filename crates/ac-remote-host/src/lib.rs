@@ -10,6 +10,11 @@ pub mod capture;
 #[cfg(windows)]
 #[path = "capture_windows.rs"]
 pub mod capture;
+#[cfg(unix)]
+pub mod capture_window;
+#[cfg(windows)]
+#[path = "capture_window_windows.rs"]
+pub mod capture_window;
 pub mod clipboard;
 pub mod control;
 pub mod drop_folder;
@@ -19,3 +24,4 @@ pub mod local_input;
 pub mod monitors;
 pub mod server;
 pub mod stream;
+pub mod window;

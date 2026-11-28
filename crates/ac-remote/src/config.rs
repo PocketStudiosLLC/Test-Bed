@@ -124,6 +124,22 @@ impl ClientConfig {
     pub fn device_name(&self) -> String {
         if self.name.is_empty() { crate::hostname() } else { self.name.clone() }
     }
+
+    /// The stream asked of hosts: what this file overrides, the host's own
+    /// default for the rest. A resolution that doesn't parse is ignored.
+    pub fn stream_settings(&self) -> crate::proto::StreamSettings {
+        let resolution = parse_resolution(&self.resolution).unwrap_or_else(|e| {
+            tracing::warn!("client.toml: {e:#}; using the host's resolution");
+            None
+        });
+        crate::proto::StreamSettings {
+            max_height: resolution,
+            fps: (self.fps > 0).then_some(self.fps),
+            bitrate_kbps: (self.bitrate_kbps > 0).then_some(self.bitrate_kbps),
+            monitor: (!self.monitor.trim().is_empty()).then(|| self.monitor.trim().to_string()),
+            show_cursor: None,
+        }
+    }
 }
 
 /// Parse "720p" / "1080" / "native" into an optional max height.
@@ -144,5 +160,16 @@ mod tests {
         assert_eq!(super::parse_resolution("720p").unwrap(), Some(720));
         assert_eq!(super::parse_resolution("native").unwrap(), None);
         assert!(super::parse_resolution("abc").is_err());
+    }
+
+    #[test]
+    fn stream_settings() {
+        let s = super::ClientConfig::default().stream_settings();
+        assert!(s.max_height.is_none() && s.fps.is_none() && s.bitrate_kbps.is_none() && s.monitor.is_none());
+        let c = super::ClientConfig { resolution: "1080p".into(), fps: 30, bitrate_kbps: 20_000, monitor: " DP-1 ".into(), ..Default::default() };
+        let s = c.stream_settings();
+        assert_eq!((s.max_height, s.fps, s.bitrate_kbps, s.monitor.as_deref()), (Some(1080), Some(30), Some(20_000), Some("DP-1")));
+        let bad = super::ClientConfig { resolution: "huge".into(), ..Default::default() };
+        assert!(bad.stream_settings().max_height.is_none());
     }
 }

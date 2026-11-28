@@ -1,7 +1,7 @@
 //! QUIC server: accepts paired clients, runs sessions, handles pairing.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -13,10 +13,10 @@ use ac_remote::net::{self, Conn};
 use ac_remote::pairing::{self, HostPairOutcome, PairingWindow};
 use ac_remote::files::Served;
 use ac_remote::proto::{FileHead, LinkReply, LinkRequest};
-use ac_remote::proto::{read_msg, write_msg, write_msg_extra, ClientMsg, ClipMsg, HostExtras, HostMsg, Motion};
+use ac_remote::proto::{read_msg, write_msg, write_msg_extra, ClientMsg, ClipMsg, HostExtras, HostFeatures, HostMsg, Motion, DG_VIDEO_FLOAT};
 use ac_remote::transport::{self, ALPN_PAIR, ALPN_PROBE, ALPN_SESSION};
 use ac_remote::trust::{AuthorizedClient, AuthorizedClients, KnownHost, KnownHosts};
-use ac_remote::video::{fragment, FrameMeta};
+use ac_remote::video::{fragment, fragment_tagged, FrameMeta};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 
@@ -400,7 +400,8 @@ impl Host {
         };
         let monitors: Vec<_> = crate::monitors::list().map(|m| m.into_iter().map(|m| m.info).collect()).unwrap_or_default();
         let welcome = HostMsg::Welcome { version: ac_remote::PROTOCOL_VERSION, host_name: self.name.clone(), monitors };
-        write_msg_extra(&mut send, &welcome, &HostExtras { os: std::env::consts::OS.into() }).await?;
+        let extras = (HostExtras { os: std::env::consts::OS.into() }, HostFeatures { float_window: true, sharp_text: true });
+        write_msg_extra(&mut send, &welcome, &extras).await?;
 
         // One client at a time: a new connection from a paired client replaces
         // the old one (typically the same laptop reconnecting after a drop).
@@ -468,6 +469,19 @@ impl Host {
             }
         }
         let _stop = StopOnDrop(ctrl.clone());
+        // The floated window's stream, while there is one, and where its
+        // input lands.
+        let float = Arc::new(Mutex::new(None::<Arc<StreamControl>>));
+        let float_target = Arc::new(Mutex::new(None::<crate::input::Target>));
+        struct StopFloat(Arc<Mutex<Option<Arc<StreamControl>>>>);
+        impl Drop for StopFloat {
+            fn drop(&mut self) {
+                if let Some(c) = self.0.lock().unwrap().take() {
+                    c.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let _stop_float = StopFloat(float.clone());
 
         // Single writer for the control stream.
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<HostMsg>();
@@ -480,6 +494,7 @@ impl Host {
         };
 
         let audio_bytes = bytes_sent.clone();
+        let bytes_float = bytes_sent.clone();
         let video = {
             let conn = conn.clone();
             let out_tx = out_tx.clone();
@@ -513,6 +528,7 @@ impl Host {
                             let _ = out_tx.send(HostMsg::Error { text: text.clone() });
                             anyhow::bail!("stream failed: {text}");
                         }
+                        StreamEvent::Moved(_) => {}
                     }
                 }
                 anyhow::Ok(())
@@ -555,6 +571,7 @@ impl Host {
         let motion = {
             let conn = conn.clone();
             let host = self.clone();
+            let float_target = float_target.clone();
             async move {
                 loop {
                     let d = conn.read_datagram().await?;
@@ -563,6 +580,10 @@ impl Host {
                             let r = match m {
                                 Motion::Abs { seq, x, y } => i.motion_abs(seq, x, y),
                                 Motion::Rel { seq, dx, dy } => i.motion_rel(seq, dx, dy),
+                                Motion::Float { seq, x, y } => match *float_target.lock().unwrap() {
+                                    Some(t) => i.motion_abs_in(seq, x, y, t),
+                                    None => Ok(()),
+                                },
                             };
                             if let Err(e) = r {
                                 tracing::warn!("pointer injection: {e}");
@@ -582,6 +603,10 @@ impl Host {
             let ctrl = ctrl.clone();
             let peer = conn.remote_address();
             let mut switch_to: Option<String> = None;
+            let conn = conn.clone();
+            // The floated window, and the one in front before it was focused.
+            let mut floated: Option<u64> = None;
+            let mut put_back: Option<u64> = None;
             async move {
                 loop {
                     // Watchdog: the client pings every 250 ms. If it goes
@@ -623,8 +648,75 @@ impl Host {
                                 i.release_all();
                             }
                         }
-                        ClientMsg::RequestKeyframe => ctrl.keyframe.store(true, Ordering::Relaxed),
+                        ClientMsg::RequestKeyframe => {
+                            ctrl.keyframe.store(true, Ordering::Relaxed);
+                            if let Some(f) = float.lock().unwrap().as_ref() {
+                                f.keyframe.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        ClientMsg::Float { window } => {
+                            stop_float(&float, &float_target);
+                            put_back = None;
+                            let found = tokio::task::spawn_blocking(move || match window {
+                                Some(id) => crate::window::info(id).ok_or_else(|| anyhow::anyhow!("the window closed")),
+                                None => crate::window::foreground(),
+                            })
+                            .await?;
+                            match found {
+                                Ok(w) => {
+                                    floated = Some(w.id);
+                                    let sharp = ctrl.sharp.load(Ordering::Relaxed);
+                                    start_float(&host, &conn, w.id, sharp, &float, &float_target, &out_tx, &bytes_float);
+                                }
+                                Err(e) => {
+                                    floated = None;
+                                    let _ = out_tx.send(HostMsg::FloatEnded { window: window.unwrap_or(0), text: format!("{e:#}") });
+                                }
+                            }
+                        }
+                        ClientMsg::Unfloat => {
+                            stop_float(&float, &float_target);
+                            floated = None;
+                            put_back = None;
+                        }
+                        ClientMsg::FocusFloat { on } => {
+                            let (want, back) = (floated, put_back);
+                            let r = tokio::task::spawn_blocking(move || -> Result<Option<u64>> {
+                                match (on, want) {
+                                    // Remember what was in front, for the monitor's viewer.
+                                    (true, Some(id)) => {
+                                        let front = crate::window::foreground().ok().map(|w| w.id).filter(|&f| f != id);
+                                        crate::window::focus(id)?;
+                                        Ok(front.or(back))
+                                    }
+                                    (false, _) => {
+                                        if let Some(b) = back {
+                                            crate::window::focus(b)?;
+                                        }
+                                        Ok(None)
+                                    }
+                                    (true, None) => Ok(back),
+                                }
+                            })
+                            .await?;
+                            match r {
+                                Ok(b) => put_back = b,
+                                Err(e) => {
+                                    tracing::info!("focusing for the floated window: {e:#}");
+                                    if !on {
+                                        put_back = None;
+                                    }
+                                }
+                            }
+                        }
                         ClientMsg::UpdateSettings(s) => *ctrl.settings.lock().unwrap() = Some(s),
+                        ClientMsg::SharpText { on } => {
+                            tracing::info!("sharp text {}", if on { "on" } else { "off" });
+                            ctrl.sharp.store(on, Ordering::Relaxed);
+                            if let Some(f) = float.lock().unwrap().as_ref() {
+                                f.sharp.store(on, Ordering::Relaxed);
+                            }
+                        }
                         ClientMsg::Ping { t_client_us } => {
                             let _ = out_tx.send(HostMsg::Pong { t_client_us, t_host_us: ac_remote::clock::now_us() });
                         }
@@ -812,6 +904,70 @@ impl Host {
             }
         }
     }
+}
+
+/// Stops streaming the floated window, if one was.
+fn stop_float(float: &Mutex<Option<Arc<StreamControl>>>, target: &Mutex<Option<crate::input::Target>>) {
+    if let Some(c) = float.lock().unwrap().take() {
+        c.stop.store(true, Ordering::Relaxed);
+    }
+    *target.lock().unwrap() = None;
+}
+
+/// Streams window `id` beside the monitor, in datagrams of its own.
+#[allow(clippy::too_many_arguments)]
+fn start_float(
+    host: &Arc<Host>,
+    conn: &Conn,
+    id: u64,
+    sharp: bool,
+    float: &Arc<Mutex<Option<Arc<StreamControl>>>>,
+    target: &Arc<Mutex<Option<crate::input::Target>>>,
+    out_tx: &mpsc::UnboundedSender<HostMsg>,
+    bytes_sent: &Arc<AtomicU64>,
+) {
+    let ctrl = Arc::new(StreamControl { sharp: AtomicBool::new(sharp), ..Default::default() });
+    *float.lock().unwrap() = Some(ctrl.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    stream::spawn_window(host.config.clone(), id, ctrl.clone(), tx);
+    let (conn, float, target, out_tx, bytes_sent) = (conn.clone(), float.clone(), target.clone(), out_tx.clone(), bytes_sent.clone());
+    tokio::spawn(async move {
+        let mut frame_id: u32 = 0;
+        // Only while this is still the floated window's stream.
+        let current = |float: &Mutex<Option<Arc<StreamControl>>>| float.lock().unwrap().as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctrl));
+        while let Some(ev) = rx.recv().await {
+            if !current(&float) {
+                break;
+            }
+            match ev {
+                StreamEvent::Info { monitor, width, height, target: t, .. } => {
+                    *target.lock().unwrap() = Some(t);
+                    let _ = out_tx.send(HostMsg::Floating { window: id, title: monitor, width, height });
+                }
+                StreamEvent::Moved(t) => *target.lock().unwrap() = Some(t),
+                StreamEvent::Frame { data, keyframe, capture_us, host_us } => {
+                    let max = conn.max_datagram_size().unwrap_or(1200);
+                    let meta = FrameMeta { frame_id, keyframe, capture_us, host_us };
+                    frame_id = frame_id.wrapping_add(1);
+                    for d in fragment_tagged(DG_VIDEO_FLOAT, meta, &data, max) {
+                        bytes_sent.fetch_add(d.len() as u64, Ordering::Relaxed);
+                        if conn.send_datagram(Bytes::from(d)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                StreamEvent::Error(text) => {
+                    let mut f = float.lock().unwrap();
+                    if f.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctrl)) {
+                        *f = None;
+                        *target.lock().unwrap() = None;
+                    }
+                    let _ = out_tx.send(HostMsg::FloatEnded { window: id, text });
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Switching sides, step one: trust the client's own shared PC (the client

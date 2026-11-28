@@ -4,8 +4,11 @@
 //! like a phone's (VA-API when available) and drawn with graphics offload.
 //!
 //! Chords (Ctrl+Alt+Shift with): Q releases or takes back keyboard and mouse,
-//! F fullscreen, D disconnect, S switch sides, R reconnect, 1–9 switch
-//! monitor. They never reach the PC.
+//! F fullscreen, D disconnect, S switch sides, R reconnect, W float the
+//! window in front, 1–9 switch monitor. They never reach the PC.
+//!
+//! Float shows the PC's window in front in a window of its own here
+//! (`remote_float`), streamed beside the screen on the same connection.
 //!
 //! Switch sides hands control the other way: this PC is shared (sharing is
 //! turned on if it was off), the two PCs trust each other's sharing over this
@@ -25,6 +28,7 @@ use ac_input::pc_keys::evdev_from_gtk;
 use ac_media::{Backend, Decoder, HwOutput, Mailbox, MediaContext};
 use ac_remote::connection::{self, NetEvent, NetHandle, Outgoing};
 use ac_remote::proto::{ClientMsg, MonitorInfo, Motion, StreamSettings};
+use crate::remote_float::FloatWindow;
 use ac_remote::hostctl;
 use ac_remote::trust::{AuthorizedClient, AuthorizedClients, KnownHost};
 use ac_remote::video::FrameMeta;
@@ -104,7 +108,21 @@ struct State {
     /// Keys, buttons and scrolls sent since the last log line.
     inputs_sent: u32,
     logged_at: Option<Instant>,
+    /// The host can float a window (Test Bed 2.6+).
+    float_supported: bool,
+    /// Float asked for, not yet answered.
+    float_pending: bool,
+    /// The host takes Sharp text (Test Bed 2.6+).
+    sharp_supported: bool,
+    /// Sharp text as clicked; `None` until then, and it follows the route
+    /// (on over the internet).
+    sharp_choice: Option<bool>,
+    /// The stream asked for: client.toml's settings, and the monitor chosen.
+    settings: StreamSettings,
 }
+
+const SHARP_OFF_TIP: &str = "Sharp text: clearer text for office work, at up to 30 fps and a little more delay. On by itself over the internet";
+const SHARP_ON_TIP: &str = "Sharp text is on: clearer text, at up to 30 fps. Click for smoother motion";
 
 pub struct Viewer {
     pub root: gtk::Box,
@@ -132,6 +150,18 @@ pub struct Viewer {
     receive_button: gtk::Button,
     receive_content: adw::ButtonContent,
     screenshot_button: gtk::Button,
+    /// Sharp text: legible text over speed, for slow links.
+    sharp_button: gtk::ToggleButton,
+    sharp_content: adw::ButtonContent,
+    float_button: gtk::Button,
+    float_content: adw::ButtonContent,
+    /// The floated window's newest decoded frame.
+    float_mailbox: Arc<Mailbox>,
+    float: RefCell<Option<Rc<FloatWindow>>>,
+    /// The PC's front window is the floated one, for the float window's
+    /// keys and clicks; the viewer's own put back the one before.
+    remote_float: Cell<bool>,
+    offload: bool,
     /// Receive files: the PC's folders, while open.
     browser: RefCell<Option<Rc<crate::remote_files::Browser>>>,
     focus_button: gtk::ToggleButton,
@@ -159,13 +189,25 @@ impl Viewer {
         let mailbox = Arc::new(Mailbox::default());
         let (ui_tx, ui_rx) = async_channel::unbounded::<NetEvent>();
         let (frame_tx, frame_rx) = mpsc::channel::<(FrameMeta, Vec<u8>)>();
+        let float_mailbox = Arc::new(Mailbox::default());
+        let (float_tx, float_rx) = mpsc::channel::<(FrameMeta, Vec<u8>)>();
         // Muted until asked: the sound stays on the PC being controlled.
         let muted = Arc::new(AtomicBool::new(true));
         let audio_muted = muted.clone();
         let audio = ac_remote::playback::spawn(&host.name).map_err(|e| tracing::warn!("remote audio: {e:#}")).ok();
-        let net = connection::spawn(host.clone(), StreamSettings::default(), client_name, move |ev| match ev {
+        // client.toml's resolution, frame rate and bitrate, when it sets them.
+        let settings = ac_remote::config::ClientConfig::load()
+            .unwrap_or_else(|e| {
+                tracing::warn!("remote: {e:#}; using the host's stream settings");
+                Default::default()
+            })
+            .stream_settings();
+        let net = connection::spawn(host.clone(), settings.clone(), client_name, move |ev| match ev {
             NetEvent::Frame { meta, data } => {
                 let _ = frame_tx.send((meta, data));
+            }
+            NetEvent::FloatFrame { meta, data } => {
+                let _ = float_tx.send((meta, data));
             }
             NetEvent::Audio { seq, data } => {
                 if let Some(a) = audio.as_ref().filter(|_| !audio_muted.load(Ordering::Relaxed)) {
@@ -180,6 +222,10 @@ impl Viewer {
         {
             let (mailbox, media, tx) = (mailbox.clone(), media.clone(), net.tx.clone());
             std::thread::Builder::new().name("remote-decode".into()).spawn(move || decode_loop(frame_rx, &mailbox, media.as_deref(), &tx))?;
+        }
+        {
+            let (mailbox, media, tx) = (float_mailbox.clone(), media.clone(), net.tx.clone());
+            std::thread::Builder::new().name("remote-float-decode".into()).spawn(move || decode_loop(float_rx, &mailbox, media.as_deref(), &tx))?;
         }
 
         let picture = gtk::Picture::builder()
@@ -252,6 +298,24 @@ impl Viewer {
             .tooltip_text(format!("Save a screenshot of {} to Pictures/Screenshots on this PC", host.name))
             .sensitive(false)
             .build();
+        let sharp_content = adw::ButtonContent::builder().icon_name("font-select-symbolic").label("Sharp text").build();
+        // Shown once the PC says it can.
+        let sharp_button = gtk::ToggleButton::builder()
+            .child(&sharp_content)
+            .tooltip_text(SHARP_OFF_TIP)
+            .sensitive(false)
+            .visible(false)
+            .build();
+        let float_content = adw::ButtonContent::builder().icon_name("window-new-symbolic").label("Float").build();
+        let float_button = gtk::Button::builder()
+            .child(&float_content)
+            .tooltip_text(format!(
+                "Open the window in front on {} in a window of its own on this PC, to use beside other apps (Ctrl+Alt+Shift+W)",
+                host.name
+            ))
+            .sensitive(false)
+            .visible(false)
+            .build();
         let transfer = gtk::Label::builder().visible(false).css_classes(["dim-label", "numeric"]).build();
         let mute_button = gtk::ToggleButton::builder()
             .icon_name("audio-volume-muted-symbolic")
@@ -284,7 +348,9 @@ impl Viewer {
         bar.append(&transfer);
         bar.append(&send_button);
         bar.append(&receive_button);
+        bar.append(&sharp_button);
         bar.append(&screenshot_button);
+        bar.append(&float_button);
         bar.append(&switch_button);
         bar.append(&task_manager_button);
         bar.append(&mute_button);
@@ -320,12 +386,20 @@ impl Viewer {
             receive_button,
             receive_content,
             screenshot_button,
+            sharp_button,
+            sharp_content,
+            float_button,
+            float_content,
+            float_mailbox,
+            float: RefCell::default(),
+            remote_float: Cell::new(false),
+            offload,
             browser: RefCell::default(),
             focus_button,
             transfer,
             selected: Cell::new(true),
             multi: Cell::new(false),
-            state: RefCell::new(State { forwarding: true, ..Default::default() }),
+            state: RefCell::new(State { forwarding: true, settings, ..Default::default() }),
             keys: RefCell::default(),
             window_active: RefCell::default(),
             tab,
@@ -362,6 +436,24 @@ impl Viewer {
             v.receive_button.connect_clicked(move |_| {
                 if let Some(v) = weak.upgrade() {
                     v.browse_files();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&v);
+            v.float_button.connect_clicked(move |_| {
+                if let Some(v) = weak.upgrade() {
+                    v.float_front();
+                }
+            });
+        }
+        {
+            // Clicked, not toggled: the route sets the button too.
+            let weak = Rc::downgrade(&v);
+            v.sharp_button.connect_clicked(move |b| {
+                if let Some(v) = weak.upgrade() {
+                    v.state.borrow_mut().sharp_choice = Some(b.is_active());
+                    v.set_sharp(b.is_active());
                 }
             });
         }
@@ -496,7 +588,9 @@ impl Viewer {
         self.stats.set_visible(!compact);
         self.send_content.set_label(if compact { "" } else { "Send file" });
         self.receive_content.set_label(if compact { "" } else { "Receive files" });
+        self.sharp_content.set_label(if compact { "" } else { "Sharp text" });
         self.switch_content.set_label(if compact { "" } else { "Switch sides" });
+        self.float_content.set_label(if compact { "" } else { "Float" });
         if fullscreen {
             self.root.remove_css_class("card");
         } else {
@@ -559,13 +653,32 @@ impl Viewer {
                     self.show_status(&format!("Connecting to {}…", self.host.name), "");
                 }
             }
-            NetEvent::Connected { mut monitors, host_os, .. } => {
+            NetEvent::Connected { mut monitors, host_os, float_window, sharp_text, .. } => {
                 tracing::info!("remote {}: connected ({})", self.host.name, host_os.as_deref().unwrap_or("os unknown"));
                 monitors.sort_by_key(|m| (m.y, m.x));
                 {
                     let mut s = self.state.borrow_mut();
                     s.connected = true;
                     s.monitors = monitors;
+                    s.float_supported = float_window;
+                    s.float_pending = false;
+                    s.sharp_supported = sharp_text;
+                }
+                self.sharp_button.set_visible(sharp_text);
+                self.sharp_button.set_sensitive(true);
+                // A new session starts with it off: say it again. Not yet
+                // clicked, the route that follows decides.
+                if let Some(on) = self.state.borrow().sharp_choice.filter(|_| sharp_text) {
+                    self.set_sharp(on);
+                }
+                self.float_button.set_visible(float_window);
+                self.float_button.set_sensitive(true);
+                // A new session: the PC's front window is its own again.
+                self.remote_float.set(false);
+                let floated = self.float.borrow().as_ref().map(|f| f.id.get()).filter(|&id| id != 0);
+                match floated {
+                    Some(id) if float_window => self.send(ClientMsg::Float { window: Some(id) }),
+                    _ => self.end_float(None),
                 }
                 self.show_status("", "");
                 self.switch_button.set_sensitive(true);
@@ -676,17 +789,121 @@ impl Viewer {
                     self.tab.viewer_message(&format!("{} couldn't open Test Bed: {text}", self.host.name));
                 }
             }
-            NetEvent::Frame { .. } | NetEvent::Audio { .. } => {}
+            NetEvent::Floating { window, title, width, height } => self.floating(window, &title, width, height),
+            NetEvent::FloatEnded { window, text } => {
+                let ours = self.float.borrow().as_ref().map(|f| f.id.get());
+                let pending = std::mem::take(&mut self.state.borrow_mut().float_pending);
+                if ours == Some(window) || (window == 0 && pending) || (pending && ours == Some(0)) {
+                    self.end_float(Some(&format!("Couldn't float a window of {}: {text}", self.host.name)));
+                } else if pending {
+                    self.tab.viewer_message(&format!("Couldn't float a window of {}: {text}", self.host.name));
+                }
+            }
+            NetEvent::Frame { .. } | NetEvent::FloatFrame { .. } | NetEvent::Audio { .. } => {}
+            NetEvent::Route { internet } => {
+                let s = self.state.borrow();
+                if s.sharp_supported && s.sharp_choice.is_none() {
+                    drop(s);
+                    tracing::info!("remote {}: sharp text {} over the {}", self.host.name, if internet { "on" } else { "off" }, if internet { "internet" } else { "LAN" });
+                    self.set_sharp(internet);
+                }
+            }
             // Only the phone app links LAN PCs for the internet.
-            NetEvent::InternetLinked(_) | NetEvent::Route { .. } => {}
+            NetEvent::InternetLinked(_) => {}
         }
         if !self.state.borrow().connected {
             self.switch_button.set_sensitive(false);
             self.send_button.set_sensitive(false);
             self.receive_button.set_sensitive(false);
             self.screenshot_button.set_sensitive(false);
+            self.sharp_button.set_sensitive(false);
             self.task_manager_button.set_sensitive(false);
+            self.float_button.set_sensitive(false);
         }
+    }
+
+    /// Floats the PC's window in front: the host streams it beside the
+    /// screen, and it opens here in a window of its own.
+    pub fn float_front(self: &Rc<Self>) {
+        {
+            let s = self.state.borrow();
+            if !s.connected || !s.float_supported || s.float_pending {
+                return;
+            }
+        }
+        // A float already open shows the new window instead.
+        self.state.borrow_mut().float_pending = true;
+        self.remote_float.set(false);
+        self.send(ClientMsg::Float { window: None });
+        self.flash("Floating the window in front…");
+    }
+
+    fn floating(self: &Rc<Self>, window: u64, title: &str, width: u32, height: u32) {
+        self.state.borrow_mut().float_pending = false;
+        let existing = self.float.borrow().clone();
+        let f = match existing {
+            Some(f) => f,
+            None => {
+                let f = FloatWindow::open(self, self.float_mailbox.clone(), &self.window, &self.host.name, self.offload);
+                *self.float.borrow_mut() = Some(f.clone());
+                f
+            }
+        };
+        tracing::info!("remote {}: floating {title:?} ({width}×{height})", self.host.name);
+        f.floating(window, title, width, height);
+    }
+
+    /// Closes the float window, if open, saying `why`.
+    fn end_float(&self, why: Option<&str>) {
+        let f = self.float.borrow_mut().take();
+        if let Some(f) = f {
+            f.end();
+            if let Some(why) = why {
+                self.tab.viewer_message(why);
+            }
+        }
+        self.remote_float.set(false);
+    }
+
+    /// The user closed the float window: the host stops streaming it, and
+    /// the window in front before it comes back.
+    pub(crate) fn float_closed(&self) {
+        self.float.borrow_mut().take();
+        self.state.borrow_mut().float_pending = false;
+        if self.state.borrow().connected {
+            self.remote_focus(false);
+            self.send(ClientMsg::Unfloat);
+        }
+    }
+
+    /// Input from the float window.
+    pub(crate) fn float_send(&self, m: ClientMsg) {
+        if self.state.borrow().connected && !self.closed.get() {
+            self.send(m);
+        }
+    }
+
+    pub(crate) fn float_motion(&self, x: f32, y: f32) {
+        if !self.state.borrow().connected {
+            return;
+        }
+        // One pointer, one sequence: the host drops motion older than the last.
+        let seq = {
+            let mut s = self.state.borrow_mut();
+            s.motion_seq = s.motion_seq.wrapping_add(1);
+            s.motion_seq
+        };
+        let _ = self.net.tx.send(Outgoing::Motion(Motion::Float { seq, x, y }));
+    }
+
+    /// The PC's front window should be the floated one (`true`) or the one
+    /// in front before (`false`), for the keys and clicks about to be sent.
+    pub(crate) fn remote_focus(&self, float: bool) {
+        if self.remote_float.get() == float || self.float.borrow().is_none() || !self.state.borrow().connected {
+            return;
+        }
+        self.remote_float.set(float);
+        self.send(ClientMsg::FocusFloat { on: float });
     }
 
     /// Lets the PC on the other end control this one instead.
@@ -812,33 +1029,8 @@ impl Viewer {
 
     /// Saves the picture shown now as a PNG in Pictures/Screenshots.
     fn screenshot(&self) {
-        let Some(texture) = self.picture.paintable().and_downcast::<gdk::Texture>() else {
-            self.tab.viewer_message(&format!("No picture from {} yet", self.host.name));
-            return;
-        };
-        // Read back here (a dma-buf texture needs GTK's GL); written off the main thread.
-        let png = texture.save_to_png_bytes();
-        let pictures = glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(|| glib::home_dir().join("Pictures"));
-        let dir = pictures.join("Screenshots");
-        let when = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d %H-%M-%S").ok()).map(|s| s.to_string()).unwrap_or_default();
-        let name = ac_remote::files::safe_name(&format!("{} {when}.png", self.host.name));
-        let (tx, rx) = async_channel::bounded::<Result<std::path::PathBuf, String>>(1);
-        std::thread::spawn(move || {
-            let r = std::fs::create_dir_all(&dir).and_then(|()| {
-                let path = ac_remote::files::unique_path(&dir, &name);
-                std::fs::write(&path, &png).map(|()| path)
-            });
-            let _ = tx.send_blocking(r.map_err(|e| format!("{e}")));
-        });
         let tab = self.tab.clone();
-        let host = self.host.name.clone();
-        glib::spawn_future_local(async move {
-            match rx.recv().await {
-                Ok(Ok(path)) => tab.viewer_message(&format!("Screenshot of {host} saved: {}", path.display())),
-                Ok(Err(e)) => tab.viewer_message(&format!("Couldn't save the screenshot: {e}")),
-                Err(_) => {}
-            }
-        });
+        save_screenshot(&self.picture, &self.host.name, move |text| tab.viewer_message(&text));
     }
 
     /// Receive files: browse the PC's folders and copy files from it.
@@ -972,7 +1164,23 @@ impl Viewer {
             return;
         }
         self.flash(&format!("Switching to {name}…"));
-        self.send(ClientMsg::UpdateSettings(StreamSettings { monitor: Some(name.to_string()), ..Default::default() }));
+        let settings = {
+            let mut s = self.state.borrow_mut();
+            s.settings.monitor = Some(name.to_string());
+            s.settings.clone()
+        };
+        self.send(ClientMsg::UpdateSettings(settings));
+    }
+
+    /// Turns Sharp text on or off at the PC, and the button to match.
+    fn set_sharp(&self, on: bool) {
+        self.sharp_button.set_active(on);
+        self.sharp_button.set_tooltip_text(Some(if on { SHARP_ON_TIP } else { SHARP_OFF_TIP }));
+        let s = self.state.borrow();
+        if s.connected && s.sharp_supported {
+            drop(s);
+            self.send(ClientMsg::SharpText { on });
+        }
     }
 
     pub fn toggle_fullscreen(&self) {
@@ -1125,6 +1333,7 @@ impl Viewer {
                 if !self.active() {
                     return glib::Propagation::Proceed;
                 }
+                self.remote_focus(false);
                 if let Some((x, y)) = self.local(ev) {
                     self.send_motion(x, y);
                 }
@@ -1182,6 +1391,7 @@ impl Viewer {
                     (ix as i32, iy as i32)
                 };
                 if ix != 0 || iy != 0 {
+                    v.remote_focus(false);
                     v.send(ClientMsg::Scroll { v120_x: ix, v120_y: iy });
                 }
                 glib::Propagation::Stop
@@ -1211,6 +1421,7 @@ impl Viewer {
                 };
                 // Held keys repeat on the PC itself.
                 if v.state.borrow_mut().keys.insert(code) {
+                    v.remote_focus(false);
                     v.send(ClientMsg::Key { code, pressed: true });
                 }
                 glib::Propagation::Stop
@@ -1254,6 +1465,7 @@ impl Viewer {
                 self.set_forwarding(f);
             }
             'f' => self.toggle_fullscreen(),
+            'w' => self.float_front(),
             's' => self.switch_sides(),
             'r' => {
                 self.reconnect();
@@ -1317,7 +1529,9 @@ impl Viewer {
         self.send_button.set_sensitive(false);
         self.receive_button.set_sensitive(false);
         self.screenshot_button.set_sensitive(false);
+        self.sharp_button.set_sensitive(false);
         self.task_manager_button.set_sensitive(false);
+        self.float_button.set_sensitive(false);
         self.show_status(&format!("Reconnecting to {}…", self.host.name), "");
         let _ = self.net.tx.send(Outgoing::Reconnect(Instant::now()));
         self.picture.grab_focus();
@@ -1338,6 +1552,7 @@ impl Viewer {
         if self.state.borrow().fullscreen {
             self.toggle_fullscreen();
         }
+        self.end_float(None);
         self.update_grab();
         let _ = self.net.tx.send(Outgoing::Quit);
         self.net.quit.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1351,7 +1566,37 @@ impl Viewer {
     }
 }
 
-fn evdev_button(gtk_button: u32) -> Option<u16> {
+/// Saves what `picture` shows now as a PNG in Pictures/Screenshots, named
+/// after `name`; `said` gets the outcome, for a toast.
+pub(crate) fn save_screenshot(picture: &gtk::Picture, name: &str, said: impl Fn(String) + 'static) {
+    let Some(texture) = picture.paintable().and_downcast::<gdk::Texture>() else {
+        return said(format!("No picture from {name} yet"));
+    };
+    // Read back here (a dma-buf texture needs GTK's GL); written off the main thread.
+    let png = texture.save_to_png_bytes();
+    let pictures = glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(|| glib::home_dir().join("Pictures"));
+    let dir = pictures.join("Screenshots");
+    let when = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d %H-%M-%S").ok()).map(|s| s.to_string()).unwrap_or_default();
+    let file = ac_remote::files::safe_name(&format!("{name} {when}.png"));
+    let (tx, rx) = async_channel::bounded::<Result<std::path::PathBuf, String>>(1);
+    std::thread::spawn(move || {
+        let r = std::fs::create_dir_all(&dir).and_then(|()| {
+            let path = ac_remote::files::unique_path(&dir, &file);
+            std::fs::write(&path, &png).map(|()| path)
+        });
+        let _ = tx.send_blocking(r.map_err(|e| format!("{e}")));
+    });
+    let name = name.to_string();
+    glib::spawn_future_local(async move {
+        match rx.recv().await {
+            Ok(Ok(path)) => said(format!("Screenshot of {name} saved: {}", path.display())),
+            Ok(Err(e)) => said(format!("Couldn't save the screenshot: {e}")),
+            Err(_) => {}
+        }
+    });
+}
+
+pub(crate) fn evdev_button(gtk_button: u32) -> Option<u16> {
     Some(match gtk_button {
         1 => 0x110, // BTN_LEFT
         2 => 0x112, // BTN_MIDDLE

@@ -34,7 +34,7 @@ impl BufferInfo {
     }
 }
 
-fn shm_to_pixel(f: wl_shm::Format) -> Option<Pixel> {
+pub(crate) fn shm_to_pixel(f: wl_shm::Format) -> Option<Pixel> {
     // wl_shm formats are little-endian packed: XRGB8888 is B,G,R,X in memory.
     Some(match f {
         wl_shm::Format::Xrgb8888 => Pixel::BGRZ,

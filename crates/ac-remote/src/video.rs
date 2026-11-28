@@ -20,6 +20,11 @@ pub struct FrameMeta {
 
 /// Split `data` into datagrams no larger than `max_dgram`.
 pub fn fragment(meta: FrameMeta, data: &[u8], max_dgram: usize) -> Vec<Vec<u8>> {
+    fragment_tagged(DG_VIDEO, meta, data, max_dgram)
+}
+
+/// [`fragment`] with another video tag (the floated window's).
+pub fn fragment_tagged(tag: u8, meta: FrameMeta, data: &[u8], max_dgram: usize) -> Vec<Vec<u8>> {
     let chunk = max_dgram.saturating_sub(HEADER_LEN).max(256);
     let count = data.len().div_ceil(chunk).max(1);
     assert!(count <= u16::MAX as usize, "frame too large");
@@ -27,7 +32,7 @@ pub fn fragment(meta: FrameMeta, data: &[u8], max_dgram: usize) -> Vec<Vec<u8>> 
     for idx in 0..count {
         let part = &data[(idx * chunk).min(data.len())..((idx + 1) * chunk).min(data.len())];
         let mut d = Vec::with_capacity(HEADER_LEN + part.len());
-        d.push(DG_VIDEO);
+        d.push(tag);
         d.push(if meta.keyframe { FLAG_KEYFRAME } else { 0 });
         d.extend_from_slice(&meta.frame_id.to_le_bytes());
         d.extend_from_slice(&(idx as u16).to_le_bytes());
@@ -58,10 +63,16 @@ pub struct Pushed {
 
 /// Reassembles frames. Frames complete in order; when a newer frame completes,
 /// any older partial frames are dropped (no jitter buffer — latest wins).
-#[derive(Default)]
 pub struct Reassembler {
+    tag: u8,
     partials: Vec<Partial>,
     last_completed: Option<u32>,
+}
+
+impl Default for Reassembler {
+    fn default() -> Self {
+        Self::tagged(DG_VIDEO)
+    }
 }
 
 fn newer(a: u32, b: u32) -> bool {
@@ -73,9 +84,14 @@ impl Reassembler {
         Self::default()
     }
 
+    /// Reassembles the video datagrams tagged `tag` only.
+    pub fn tagged(tag: u8) -> Self {
+        Self { tag, partials: Vec::new(), last_completed: None }
+    }
+
     pub fn push(&mut self, d: &[u8]) -> Pushed {
         let mut res = Pushed::default();
-        if d.len() < HEADER_LEN || d[0] != DG_VIDEO {
+        if d.len() < HEADER_LEN || d[0] != self.tag {
             return res;
         }
         let meta = FrameMeta {
@@ -215,6 +231,15 @@ mod tests {
             let fr = fragment(meta(id), &[0u8; 10], 1200);
             assert!(r.push(&fr[0]).frame.is_some(), "frame {id}");
         }
+    }
+
+    #[test]
+    fn float_video_is_its_own() {
+        let mut main = Reassembler::new();
+        let mut float = Reassembler::tagged(crate::proto::DG_VIDEO_FLOAT);
+        let f = fragment_tagged(crate::proto::DG_VIDEO_FLOAT, meta(1), &[3u8; 10], 1200);
+        assert!(main.push(&f[0]).frame.is_none());
+        assert!(float.push(&f[0]).frame.is_some());
     }
 
     #[test]

@@ -50,6 +50,24 @@ pub enum ClientMsg {
     SwitchSides { host_name: String, host_fingerprint: String, port: u16 },
     /// This computer now accepts the host's viewer: open it.
     SwitchNow,
+    /// Test Bed 2.6+, to hosts whose [`HostFeatures`] say `float_window`:
+    /// stream one window by itself beside the monitor, in video datagrams
+    /// tagged [`DG_VIDEO_FLOAT`]. `None` is the window in front now; `Some`
+    /// names one the host floated before (after a reconnect). Answered with
+    /// `Floating`, or `FloatEnded` when it can't. A second `Float` replaces
+    /// the window floated.
+    Float { window: Option<u64> },
+    /// Stop streaming the floated window.
+    Unfloat,
+    /// Keys and clicks from now on are for the floated window (`true`): the
+    /// host brings it to the front. `false` puts back the window that was in
+    /// front before, for the monitor's viewer.
+    FocusFloat { on: bool },
+    /// Test Bed 2.6+, to hosts whose [`HostFeatures`] say `sharp_text`:
+    /// encode for legible text over speed (30 fps at most, a slower preset,
+    /// a larger rate buffer), for the monitor and the floated window. Off
+    /// until sent; sent again on every new session.
+    SharpText { on: bool },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -63,6 +81,11 @@ pub enum HostMsg {
     /// The identity the host's viewer will connect back with.
     SwitchReady { client_name: String, client_fingerprint: String },
     SwitchRefused { text: String },
+    /// The floated window's stream (re)started at this size.
+    Floating { window: u64, title: String, width: u32, height: u32 },
+    /// The floated window can't be streamed (any more): closed, or never
+    /// could. `window` is 0 when no window was found to float.
+    FloatEnded { window: u64, text: String },
 }
 
 /// Written after `Welcome` in the same frame (Test Bed 2.4+). Older viewers
@@ -72,6 +95,24 @@ pub enum HostMsg {
 pub struct HostExtras {
     /// `std::env::consts::OS` on the host: "linux", "windows", …
     pub os: String,
+}
+
+/// Written after [`HostExtras`] in the same frame (Test Bed 2.6+): what the
+/// host can do beyond the first protocol. Older viewers decode `HostExtras`
+/// alone and ignore what follows; read with [`decode_welcome`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct HostFeatures {
+    /// It streams a single window on request ([`ClientMsg::Float`]).
+    pub float_window: bool,
+    /// It takes [`ClientMsg::SharpText`].
+    pub sharp_text: bool,
+}
+
+/// The extras a `Welcome` frame carries after the message: each part is
+/// `None`/default when an older host left it out.
+pub fn decode_welcome_extras(rest: &[u8]) -> (Option<HostExtras>, HostFeatures) {
+    let Ok((extras, rest)) = postcard::take_from_bytes::<HostExtras>(rest) else { return (None, HostFeatures::default()) };
+    (Some(extras), postcard::from_bytes(rest).unwrap_or_default())
 }
 
 /// Maximum control message size; anything larger is a protocol error.
@@ -100,6 +141,17 @@ pub async fn write_msg_extra<T: Serialize, E: Serialize>(w: &mut crate::net::Sen
 /// Read one message; `Ok(None)` on clean end of stream.
 pub async fn read_msg<T: DeserializeOwned>(r: &mut crate::net::RecvStream) -> Result<Option<T>> {
     Ok(read_msg_extra::<T, ()>(r).await?.map(|(m, _)| m))
+}
+
+/// Read one message and the raw bytes written after it in the same frame.
+pub async fn read_msg_rest<T: DeserializeOwned>(r: &mut crate::net::RecvStream) -> Result<Option<(T, Vec<u8>)>> {
+    match read_frame(r).await? {
+        Some(body) => {
+            let (msg, rest) = postcard::take_from_bytes(&body)?;
+            Ok(Some((msg, rest.to_vec())))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Read one message and whatever [`write_msg_extra`] put after it, if
@@ -320,6 +372,11 @@ pub const DG_VIDEO: u8 = 0;
 pub const DG_MOTION_ABS: u8 = 1;
 pub const DG_MOTION_REL: u8 = 2;
 pub const DG_AUDIO: u8 = 3;
+/// The floated window's video ([`ClientMsg::Float`]), fragmented like
+/// [`DG_VIDEO`]'s.
+pub const DG_VIDEO_FLOAT: u8 = 4;
+/// Absolute pointer motion within the floated window.
+pub const DG_MOTION_FLOAT: u8 = 5;
 
 /// Desktop audio: 48 kHz stereo Opus, one 10 ms frame per datagram.
 pub const AUDIO_RATE: u32 = 48_000;
@@ -349,6 +406,9 @@ pub enum Motion {
     Abs { seq: u32, x: f32, y: f32 },
     /// Relative motion in host pixels.
     Rel { seq: u32, dx: f32, dy: f32 },
+    /// Normalised position in the floated window, 0..1. Shares `seq` with
+    /// the others: one pointer.
+    Float { seq: u32, x: f32, y: f32 },
 }
 
 impl Motion {
@@ -356,6 +416,7 @@ impl Motion {
         let (tag, seq, a, b) = match *self {
             Motion::Abs { seq, x, y } => (DG_MOTION_ABS, seq, x, y),
             Motion::Rel { seq, dx, dy } => (DG_MOTION_REL, seq, dx, dy),
+            Motion::Float { seq, x, y } => (DG_MOTION_FLOAT, seq, x, y),
         };
         let mut v = Vec::with_capacity(13);
         v.push(tag);
@@ -378,13 +439,14 @@ impl Motion {
         match d[0] {
             DG_MOTION_ABS => Some(Motion::Abs { seq, x: a, y: b }),
             DG_MOTION_REL => Some(Motion::Rel { seq, dx: a, dy: b }),
+            DG_MOTION_FLOAT => Some(Motion::Float { seq, x: a, y: b }),
             _ => None,
         }
     }
 
     pub fn seq(&self) -> u32 {
         match *self {
-            Motion::Abs { seq, .. } | Motion::Rel { seq, .. } => seq,
+            Motion::Abs { seq, .. } | Motion::Rel { seq, .. } | Motion::Float { seq, .. } => seq,
         }
     }
 }
@@ -422,7 +484,7 @@ mod tests {
 
     #[test]
     fn motion_roundtrip() {
-        for m in [Motion::Abs { seq: 7, x: 0.25, y: 0.75 }, Motion::Rel { seq: u32::MAX, dx: -3.5, dy: 12.0 }] {
+        for m in [Motion::Abs { seq: 7, x: 0.25, y: 0.75 }, Motion::Rel { seq: u32::MAX, dx: -3.5, dy: 12.0 }, Motion::Float { seq: 3, x: 0.5, y: 0.1 }] {
             assert_eq!(Motion::decode(&m.encode()), Some(m));
         }
         assert_eq!(Motion::decode(&[1, 2, 3]), None);
@@ -467,5 +529,23 @@ mod extras_tests {
         assert!(e.is_none());
         // An older viewer decodes Welcome alone and ignores the rest.
         assert!(matches!(postcard::from_bytes::<HostMsg>(&extended).unwrap(), HostMsg::Welcome { .. }));
+    }
+
+    #[test]
+    fn features_follow_extras() {
+        let extras = HostExtras { os: "linux".into() };
+        let features = HostFeatures { float_window: true, sharp_text: true };
+        let mut both = postcard::to_stdvec(&extras).unwrap();
+        both.extend(postcard::to_stdvec(&features).unwrap());
+        // An older viewer still reads the OS.
+        let (_, e) = decode_extra::<HostMsg, HostExtras>(&[postcard::to_stdvec(&welcome()).unwrap(), both.clone()].concat()).unwrap();
+        assert_eq!(e.unwrap().os, "linux");
+        let (e, f) = decode_welcome_extras(&both);
+        assert_eq!(e.unwrap().os, "linux");
+        assert_eq!(f, features);
+        // An older host: the OS alone, or nothing.
+        let (e, f) = decode_welcome_extras(&postcard::to_stdvec(&extras).unwrap());
+        assert_eq!((e.unwrap().os.as_str(), f), ("linux", HostFeatures::default()));
+        assert!(decode_welcome_extras(&[]).0.is_none());
     }
 }
