@@ -188,6 +188,8 @@ pub struct RemoteTab {
     /// Fingerprint of the one viewer shown alone (focus or fullscreen).
     focused: RefCell<Option<String>>,
     fullscreen: Cell<bool>,
+    /// The window is narrow (tiled beside another app): the PC bars lose their words.
+    narrow: Cell<bool>,
     /// Set while the switch is moved by a refresh, not the user.
     syncing: Cell<bool>,
     refreshing: Cell<bool>,
@@ -336,6 +338,7 @@ impl RemoteTab {
             selected: RefCell::default(),
             focused: RefCell::default(),
             fullscreen: Cell::new(false),
+            narrow: Cell::new(false),
             syncing: Cell::new(false),
             refreshing: Cell::new(false),
             busy: Cell::new(false),
@@ -1175,6 +1178,14 @@ impl RemoteTab {
         }
     }
 
+    /// The window's width band changed.
+    pub fn set_width(&self, w: crate::width::Width) {
+        let narrow = w >= crate::width::Width::Narrow;
+        if self.narrow.replace(narrow) != narrow {
+            self.relayout();
+        }
+    }
+
     /// Lays the tiles out in a grid: one fills the tab, two to four go two
     /// by two, more three across. A focused PC is shown alone.
     fn relayout(&self) {
@@ -1194,7 +1205,7 @@ impl RemoteTab {
             self.grid.attach(&v.root, (i % cols) as i32, (i / cols) as i32, 1, 1);
         }
         for v in &viewers {
-            v.arrange(multi, focused.as_deref() == Some(v.fingerprint()));
+            v.arrange(multi, focused.as_deref() == Some(v.fingerprint()), self.narrow.get());
         }
         let fullscreen = self.fullscreen.get();
         let margin = if fullscreen { 0 } else { 12 };

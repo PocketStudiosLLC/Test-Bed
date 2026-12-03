@@ -34,6 +34,10 @@ pub fn build(app: &adw::Application, media: Arc<MediaContext>) {
 
     let remote = crate::remote::RemoteTab::new(&window, &toasts, &toolbar, Some(media), false);
     toasts.set_child(Some(&remote.root));
+    {
+        let remote = remote.clone();
+        crate::width::watch(&window, move |w| remote.set_width(w));
+    }
 
     // `test-bed --connect <fingerprint>`: another PC switched sides and its
     // share service asks this Test Bed to connect back.

@@ -13,6 +13,7 @@ use ac_device::{AppAction, RunView, UiCommand};
 use adw::prelude::*;
 use gtk::{gio, glib};
 
+use crate::width::{Width, Words};
 use crate::window::App;
 
 /// Builds the action from the package name.
@@ -38,6 +39,10 @@ pub struct TestBar {
     pub graphs: gtk::ToggleButton,
     run: RefCell<RunView>,
     started: Cell<Option<Instant>>,
+    /// Labels dropped as the window narrows.
+    words: RefCell<Words>,
+    /// The App, Input, Capture and Run headings.
+    headings: Vec<gtk::Widget>,
 }
 
 fn button(label: &str, tooltip: &str) -> gtk::Button {
@@ -87,7 +92,7 @@ impl TestBar {
 
         // App.
         let app_box = section("App");
-        let choose = gtk::Button::builder().child(&content("document-open-symbolic", "APK…")).tooltip_text("Choose an APK to install").build();
+        let choose = gtk::Button::builder().tooltip_text("Choose an APK to install").build();
         let apk_label = gtk::Label::builder().label("No APK").max_width_chars(22).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
         apk_label.add_css_class("dim-label");
         let install = button("Install", "Install the APK on every connected phone");
@@ -113,26 +118,43 @@ impl TestBar {
         app_box.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         app_box.append(&package);
         app_box.append(&packages_button);
-        let actions: [(&str, &str, MakeAction); 4] = [
-            ("Launch", "Open the app on every phone", AppAction::Launch),
-            ("Stop", "Force-stop the app on every phone", AppAction::Stop),
-            ("Clear data", "Wipe the app's data on every phone", AppAction::ClearData),
-            ("Uninstall", "Remove the app from every phone", AppAction::Uninstall),
+        let actions: [(&str, &str, &str, MakeAction); 4] = [
+            ("media-playback-start-symbolic", "Launch", "Open the app on every phone", AppAction::Launch),
+            ("media-playback-stop-symbolic", "Stop", "Force-stop the app on every phone", AppAction::Stop),
+            ("edit-clear-all-symbolic", "Clear data", "Wipe the app's data on every phone", AppAction::ClearData),
+            ("user-trash-symbolic", "Uninstall", "Remove the app from every phone", AppAction::Uninstall),
         ];
-        let action_buttons: Vec<(gtk::Button, MakeAction)> =
-            actions.iter().map(|(l, t, a)| (button(l, t), *a)).collect();
+        let mut words = Words::new();
+        let choose_content = content("document-open-symbolic", "APK…");
+        words.add(&choose_content, Width::Compact);
+        choose.set_child(Some(&choose_content));
+        let action_buttons: Vec<(gtk::Button, MakeAction)> = actions
+            .iter()
+            .map(|(icon, l, t, a)| {
+                let c = content(icon, l);
+                words.add(&c, Width::Compact);
+                (gtk::Button::builder().child(&c).tooltip_text(*t).build(), *a)
+            })
+            .collect();
         for (b, _) in &action_buttons {
             app_box.append(b);
         }
 
         // Captures.
         let cap_box = section("Capture");
-        let shot = gtk::Button::builder().child(&content("camera-photo-symbolic", "Screenshot")).tooltip_text("Screenshot every phone").build();
-        let record =
-            gtk::ToggleButton::builder().child(&content("media-record-symbolic", "Record")).tooltip_text("Record every phone's screen").build();
+        let (shot_c, record_c, graphs_c) = (
+            content("camera-photo-symbolic", "Screenshot"),
+            content("media-record-symbolic", "Record"),
+            content("utilities-system-monitor-symbolic", "Graphs"),
+        );
+        for c in [&shot_c, &record_c, &graphs_c] {
+            words.add(c, Width::Compact);
+        }
+        let shot = gtk::Button::builder().child(&shot_c).tooltip_text("Screenshot every phone").build();
+        let record = gtk::ToggleButton::builder().child(&record_c).tooltip_text("Record every phone's screen").build();
         record.add_css_class("record-toggle");
         let graphs = gtk::ToggleButton::builder()
-            .child(&content("utilities-system-monitor-symbolic", "Graphs"))
+            .child(&graphs_c)
             .tooltip_text("Show frame rate, CPU, memory and temperature on each tile (always on during a run)")
             .build();
         cap_box.append(&shot);
@@ -191,6 +213,8 @@ impl TestBar {
             graphs,
             run: RefCell::new(RunView { active: false, name: String::new(), dir: PathBuf::new(), crashes: 0 }),
             started: Cell::new(None),
+            words: RefCell::new(words),
+            headings: [&run_box, &app_box, &input_box, &cap_box].iter().filter_map(|b| b.first_child()).collect(),
         });
 
         let w = weak.clone();
@@ -419,5 +443,27 @@ impl TestBar {
         self.syncing.set(true);
         self.record.set_active(any);
         self.syncing.set(false);
+    }
+}
+
+impl TestBar {
+    /// `content`, from outside the bar (the header row), drops its words
+    /// with the rest at `drop_at`.
+    pub fn add_words(&self, content: &adw::ButtonContent, drop_at: Width) {
+        self.words.borrow_mut().add(content, drop_at);
+    }
+
+    /// The window's width band changed: fewer words, shorter entries.
+    pub fn set_width(&self, w: Width) {
+        self.words.borrow().apply(w);
+        for h in &self.headings {
+            h.set_visible(w < Width::Tiny);
+        }
+        let compact = w >= Width::Compact;
+        let tiny = w >= Width::Tiny;
+        self.package.set_width_chars(if tiny { 8 } else if compact { 12 } else { 24 });
+        self.apk_label.set_max_width_chars(if compact { 10 } else { 22 });
+        // The run's name is optional: no room for it in a narrow tile.
+        self.run_name.set_visible(!tiny);
     }
 }

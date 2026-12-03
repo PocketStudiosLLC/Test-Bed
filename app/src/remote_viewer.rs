@@ -270,7 +270,13 @@ impl Viewer {
 
         let disconnect = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Disconnect (Ctrl+Alt+Shift+D)").build();
         disconnect.add_css_class("flat");
-        let title = gtk::Label::builder().label(&host.name).css_classes(["heading"]).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let title = gtk::Label::builder()
+            .label(&host.name)
+            .css_classes(["heading"])
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .width_chars(4)
+            .tooltip_text(&host.name)
+            .build();
         let monitors_box = gtk::Box::builder().spacing(4).margin_start(12).build();
         let stats = gtk::Label::builder().hexpand(true).halign(gtk::Align::End).css_classes(["dim-label", "numeric"]).build();
         let switch_content = adw::ButtonContent::builder().icon_name("object-flip-horizontal-symbolic").label("Switch sides").build();
@@ -341,22 +347,34 @@ impl Viewer {
             .build();
         let fullscreen_button = gtk::Button::builder().icon_name("view-fullscreen-symbolic").tooltip_text("Fullscreen (Ctrl+Alt+Shift+F)").build();
         let focus_button = gtk::ToggleButton::builder().icon_name("zoom-fit-best-symbolic").tooltip_text("Show only this PC").visible(false).build();
+        // The name and Disconnect stay put; the rest scrolls sideways when
+        // the tile is narrower than its buttons (a window tiled beside
+        // another), instead of making the whole window wider than its tile.
+        let tools = gtk::Box::builder().spacing(6).build();
+        tools.append(&monitors_box);
+        tools.append(&stats);
+        tools.append(&transfer);
+        tools.append(&send_button);
+        tools.append(&receive_button);
+        tools.append(&sharp_button);
+        tools.append(&screenshot_button);
+        tools.append(&float_button);
+        tools.append(&switch_button);
+        tools.append(&task_manager_button);
+        tools.append(&mute_button);
+        tools.append(&reconnect_button);
+        tools.append(&fullscreen_button);
+        tools.append(&focus_button);
+        let tools_scroll = gtk::ScrolledWindow::builder()
+            .child(&tools)
+            .hscrollbar_policy(gtk::PolicyType::External)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(true)
+            .hexpand(true)
+            .build();
         let bar = gtk::Box::builder().spacing(6).css_classes(["remote-bar"]).build();
         bar.append(&title);
-        bar.append(&monitors_box);
-        bar.append(&stats);
-        bar.append(&transfer);
-        bar.append(&send_button);
-        bar.append(&receive_button);
-        bar.append(&sharp_button);
-        bar.append(&screenshot_button);
-        bar.append(&float_button);
-        bar.append(&switch_button);
-        bar.append(&task_manager_button);
-        bar.append(&mute_button);
-        bar.append(&reconnect_button);
-        bar.append(&fullscreen_button);
-        bar.append(&focus_button);
+        bar.append(&tools_scroll);
         bar.append(&disconnect);
         let root = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).vexpand(true).css_classes(["card", "pc-tile"]).build();
         root.append(&bar);
@@ -577,10 +595,11 @@ impl Viewer {
 
     /// How the tab shows this viewer: `multi` when other PCs are connected
     /// too, `focused` when it's the only one shown of several.
-    pub fn arrange(&self, multi: bool, focused: bool) {
+    /// `narrow`: the window is too narrow for the bar's words.
+    pub fn arrange(&self, multi: bool, focused: bool, narrow: bool) {
         self.multi.set(multi);
         let fullscreen = self.state.borrow().fullscreen;
-        let compact = multi && !focused && !fullscreen;
+        let compact = !fullscreen && (narrow || (multi && !focused));
         self.focus_button.set_visible(multi && !fullscreen);
         self.focus_button.set_active(focused);
         self.focus_button.set_tooltip_text(Some(if focused { "Show all PCs" } else { "Show only this PC" }));

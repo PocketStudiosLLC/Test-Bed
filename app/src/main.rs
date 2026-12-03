@@ -28,6 +28,7 @@ mod slot_card;
 #[cfg(unix)]
 mod testbar;
 mod texture;
+mod width;
 #[cfg(unix)]
 mod window;
 

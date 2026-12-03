@@ -281,7 +281,8 @@ pub fn build(
     add_button.add_css_class("suggested-action");
     add_button.set_action_name(Some("win.pair"));
 
-    let status = gtk::Label::builder().xalign(0.0).build();
+    // Shortened with … in a narrow window; the whole line is its tooltip.
+    let status = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
     status.add_css_class("caption");
     status.add_css_class("dim-label");
     status.add_css_class("statusbar");
@@ -335,7 +336,16 @@ pub fn build(
     let focus_page = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     focus_page.append(&thumb_rail);
     focus_page.append(&focus_stack);
-    focus_page.append(&rail);
+    // The hardware buttons scroll in a short window rather than make it
+    // taller than its tile.
+    let rail_scroll = gtk::ScrolledWindow::builder()
+        .child(&rail)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .valign(gtk::Align::Center)
+        .build();
+    focus_page.append(&rail_scroll);
 
     let views = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).transition_duration(150).build();
     views.add_named(&content, Some("grid"));
@@ -507,6 +517,29 @@ pub fn build(
         &[mirror_toggle.upcast_ref(), broadcast_toggle.upcast_ref()],
     );
     toolbar.add_top_bar(&test_bar.root);
+    {
+        // Tiled beside another app: the bars drop their words rather than
+        // make the window wider than its tile.
+        use crate::width::Width;
+        let content = |b: &gtk::Widget| b.first_child().and_downcast::<adw::ButtonContent>();
+        for (b, at) in [
+            (add_button.upcast_ref::<gtk::Widget>(), Width::Compact),
+            (mirror_toggle.upcast_ref(), Width::Compact),
+            (broadcast_toggle.upcast_ref(), Width::Compact),
+            (phones_tab.upcast_ref(), Width::Tiny),
+            (pc_tab.upcast_ref(), Width::Tiny),
+        ] {
+            if let Some(c) = content(b) {
+                test_bar.add_words(&c, at);
+            }
+        }
+        test_bar.add_words(&reconnect_content, Width::Compact);
+        let (bar, remote) = (test_bar.clone(), app_rc.remote.clone());
+        crate::width::watch(&window, move |w| {
+            bar.set_width(w);
+            remote.set_width(w);
+        });
+    }
     // The active tab is blue, the other the plain gray of a button. The
     // phone tools below the tabs only apply to the Phones page.
     phones_tab.add_css_class("suggested-action");
@@ -2089,6 +2122,7 @@ impl App {
             line.push_str(&format!("  ·  ↓ {:.1} Mbit/s", kbps as f64 / 1000.0));
         }
         self.status.set_label(&line);
+        self.status.set_tooltip_text(Some(&line));
     }
 }
 
