@@ -657,9 +657,19 @@ impl Host {
                         ClientMsg::Float { window } => {
                             stop_float(&float, &float_target);
                             put_back = None;
-                            let found = tokio::task::spawn_blocking(move || match window {
-                                Some(id) => crate::window::info(id).ok_or_else(|| anyhow::anyhow!("the window closed")),
-                                None => crate::window::foreground(),
+                            // The monitor the viewer watches: the floated window leaves it.
+                            let streamed = host.session.lock().unwrap().as_ref().filter(|s| s.id == id).and_then(|s| s.stream.as_ref().map(|t| t.0.clone()));
+                            let found = tokio::task::spawn_blocking(move || -> Result<crate::window::Window> {
+                                let w = match window {
+                                    Some(id) => crate::window::info(id).ok_or_else(|| anyhow::anyhow!("the window closed")),
+                                    None => crate::window::foreground(),
+                                }?;
+                                match crate::window::move_aside(w.id, streamed.as_deref()) {
+                                    Ok(Some(to)) => tracing::info!("moved {:?} to monitor {to} to float it", w.title),
+                                    Ok(None) => {}
+                                    Err(e) => tracing::info!("couldn't move {:?} to another monitor: {e:#}", w.title),
+                                }
+                                Ok(w)
                             })
                             .await?;
                             match found {

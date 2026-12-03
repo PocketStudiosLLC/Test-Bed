@@ -1365,7 +1365,7 @@ impl App {
         let paintable = self.cards.get(i).and_then(|c| c.picture.paintable()).or_else(|| self.focus_pictures.get(i)?.paintable());
         let result = match paintable.and_downcast::<gdk::Texture>() {
             None => Err("No picture from that phone yet (is it mirroring?)".to_owned()),
-            Some(texture) => texture.save_to_png(path).map_err(|e| format!("Could not save the screenshot: {e}")),
+            Some(texture) => std::fs::write(path, crate::texture::png_bytes(&texture)).map_err(|e| format!("Could not save the screenshot: {e}")),
         };
         match (request, result) {
             (Some(request), r) => self.send(UiCommand::FrameSaved { request, error: r.err() }),

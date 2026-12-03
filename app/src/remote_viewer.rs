@@ -1573,7 +1573,7 @@ pub(crate) fn save_screenshot(picture: &gtk::Picture, name: &str, said: impl Fn(
         return said(format!("No picture from {name} yet"));
     };
     // Read back here (a dma-buf texture needs GTK's GL); written off the main thread.
-    let png = texture.save_to_png_bytes();
+    let png = crate::texture::png_bytes(&texture);
     let pictures = glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(|| glib::home_dir().join("Pictures"));
     let dir = pictures.join("Screenshots");
     let when = glib::DateTime::now_local().ok().and_then(|d| d.format("%Y-%m-%d %H-%M-%S").ok()).map(|s| s.to_string()).unwrap_or_default();

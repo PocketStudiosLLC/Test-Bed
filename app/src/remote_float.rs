@@ -46,6 +46,8 @@ pub struct FloatWindow {
     keys: RefCell<HashSet<u16>>,
     buttons: RefCell<HashSet<u16>>,
     wheel: Cell<(f64, f64)>,
+    /// Where the pointer is over the picture, for a scroll.
+    pointer: Cell<Option<(f64, f64)>>,
     /// Closed by the viewer (the stream ended), not by the user.
     ended: Cell<bool>,
 }
@@ -104,6 +106,7 @@ impl FloatWindow {
             keys: RefCell::default(),
             buttons: RefCell::default(),
             wheel: Cell::new((0.0, 0.0)),
+            pointer: Cell::new(None),
             ended: Cell::new(false),
         });
         {
@@ -266,11 +269,23 @@ impl FloatWindow {
         let motion = gtk::EventControllerMotion::new();
         {
             let weak = Rc::downgrade(self);
+            // Hovering doesn't move the PC's pointer, so watching this window
+            // doesn't fight whoever (or whatever) is using the PC: it moves
+            // there for a click, a drag or a scroll.
             motion.connect_motion(move |_, x, y| {
-                if let Some(f) = weak.upgrade()
-                    && f.window.is_active()
-                {
-                    f.motion(x, y);
+                if let Some(f) = weak.upgrade() {
+                    f.pointer.set(Some((x, y)));
+                    if f.window.is_active() && !f.buttons.borrow().is_empty() {
+                        f.motion(x, y);
+                    }
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            motion.connect_leave(move |_| {
+                if let Some(f) = weak.upgrade() {
+                    f.pointer.set(None);
                 }
             });
         }
@@ -320,7 +335,9 @@ impl FloatWindow {
             let weak = Rc::downgrade(self);
             scroll.connect_scroll(move |c, dx, dy| {
                 let Some(f) = weak.upgrade() else { return glib::Propagation::Proceed };
+                let Some((x, y)) = f.pointer.get() else { return glib::Propagation::Proceed };
                 f.take_focus();
+                f.motion(x, y);
                 let per_notch = if c.unit() == gdk::ScrollUnit::Wheel { 1.0 } else { PIXELS_PER_NOTCH };
                 let (mut wx, mut wy) = f.wheel.get();
                 wx += dx / per_notch * 120.0;

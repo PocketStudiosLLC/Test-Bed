@@ -78,3 +78,16 @@ fn color_state(c: &ColorInfo) -> gdk::ColorState {
         p.build_color_state().unwrap_or_else(|_| gdk::ColorState::srgb())
     })
 }
+
+/// `texture` as PNG bytes in sRGB. A video frame is YUV: GTK's own
+/// `save_to_png` writes its planes as if they were RGB (purple), so it is
+/// downloaded as sRGB RGBA first. Call on the main thread (a dma-buf texture
+/// needs GTK's GL).
+pub fn png_bytes(texture: &gdk::Texture) -> glib::Bytes {
+    use gtk::prelude::TextureExt;
+    let mut d = gdk::TextureDownloader::new(texture);
+    d.set_format(gdk::MemoryFormat::R8g8b8a8);
+    d.set_color_state(&gdk::ColorState::srgb());
+    let (bytes, stride) = d.download_bytes();
+    gdk::MemoryTexture::new(texture.width(), texture.height(), gdk::MemoryFormat::R8g8b8a8, &bytes, stride).save_to_png_bytes()
+}
