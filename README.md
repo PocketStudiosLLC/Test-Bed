@@ -212,7 +212,7 @@ no tile, and a welcome page shows while no phone is added.
   at once. Choose an APK (its package fills in) or pick an installed app.
   Each tile shows ✓ or ✗ with the phone's reason.
 - **Screenshot** at full resolution (over ADB, apps that block screenshots
-  are captured too where Android allows it: Android 10 and 11 do), and **Record**
+  are captured too where Android allows it: up to Android 11 it does), and **Record**
   every phone into MP4 files. Recordings are made on the
   PC from the mirror stream, so there is no time limit and phones without
   ADB record too.

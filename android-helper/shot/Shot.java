@@ -2,10 +2,15 @@ package org.androidcontroller.shot;
 
 import android.graphics.Bitmap;
 import android.graphics.ColorSpace;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
+import android.media.Image;
+import android.media.ImageReader;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Looper;
+import android.view.Surface;
 
 import java.io.BufferedOutputStream;
 import java.io.FileDescriptor;
@@ -20,10 +25,12 @@ import java.lang.reflect.Method;
  *
  *   CLASSPATH=/data/local/tmp/test-bed-shot.jar app_process / org.androidcontroller.shot.Shot
  *
- * It asks SurfaceFlinger for the screen the way the system's own rotation
- * animation does, with secure layers included. Whether SurfaceFlinger honours
- * that for the shell user depends on the Android version: if it can't, this
- * exits non-zero and Test Bed falls back to `screencap`.
+ * Up to Android 11 the shell user may create a secure virtual display (as
+ * scrcpy's mirror does), which shows secure windows: one frame of it, at the
+ * screen's own size, is the screenshot. A direct capture is refused there
+ * whenever a secure window is visible ("FB is protected"). Newer Android
+ * refuses both to the shell user; the direct capture is still tried. If
+ * nothing works this exits non-zero and Test Bed falls back to `screencap`.
  */
 public final class Shot {
     private Shot() {}
@@ -53,6 +60,10 @@ public final class Shot {
 
     private static Bitmap capture() {
         int sdk = Build.VERSION.SDK_INT;
+        if (sdk <= 30) {
+            Bitmap b = tryVirtualDisplay();
+            if (b != null) return b;
+        }
         if (sdk >= 34) {
             Bitmap b = tryCapture("android.window.ScreenCapture");
             if (b != null) return b;
@@ -114,6 +125,76 @@ public final class Shot {
         } catch (Throwable t) {
             System.err.println("legacy: " + t);
             return null;
+        }
+    }
+
+    /**
+     * A secure virtual display showing the built-in one's layers, into an
+     * ImageReader: its first frame.
+     */
+    private static Bitmap tryVirtualDisplay() {
+        IBinder display = null;
+        ImageReader reader = null;
+        Class<?> sc;
+        try {
+            sc = Class.forName("android.view.SurfaceControl");
+        } catch (Throwable t) {
+            return null;
+        }
+        try {
+            if (Looper.myLooper() == null) Looper.prepareMainLooper();
+            Object dmg = Class.forName("android.hardware.display.DisplayManagerGlobal").getMethod("getInstance").invoke(null);
+            Object info = dmg.getClass().getMethod("getDisplayInfo", int.class).invoke(dmg, 0);
+            Class<?> ic = info.getClass();
+            // The logical size is the current orientation's, so the picture is upright.
+            int w = ic.getField("logicalWidth").getInt(info);
+            int h = ic.getField("logicalHeight").getInt(info);
+            int layerStack = ic.getField("layerStack").getInt(info);
+
+            reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2);
+            display = (IBinder) sc.getMethod("createDisplay", String.class, boolean.class).invoke(null, "test-bed-shot", true);
+            Rect rect = new Rect(0, 0, w, h);
+            sc.getMethod("openTransaction").invoke(null);
+            try {
+                sc.getMethod("setDisplaySurface", IBinder.class, Surface.class).invoke(null, display, reader.getSurface());
+                sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class).invoke(null, display, 0, rect, rect);
+                sc.getMethod("setDisplayLayerStack", IBinder.class, int.class).invoke(null, display, layerStack);
+            } finally {
+                sc.getMethod("closeTransaction").invoke(null);
+            }
+
+            Image image = null;
+            long deadline = System.currentTimeMillis() + 3000;
+            while (image == null && System.currentTimeMillis() < deadline) {
+                Thread.sleep(30);
+                image = reader.acquireLatestImage();
+            }
+            if (image == null) {
+                System.err.println("virtual display: no frame");
+                return null;
+            }
+            try {
+                Image.Plane plane = image.getPlanes()[0];
+                int pixelStride = plane.getPixelStride();
+                int rowStride = plane.getRowStride();
+                int padded = rowStride / pixelStride;
+                Bitmap wide = Bitmap.createBitmap(padded, h, Bitmap.Config.ARGB_8888);
+                wide.copyPixelsFromBuffer(plane.getBuffer());
+                return padded == w ? wide : Bitmap.createBitmap(wide, 0, 0, w, h);
+            } finally {
+                image.close();
+            }
+        } catch (Throwable t) {
+            System.err.println("virtual display: " + t);
+            return null;
+        } finally {
+            if (display != null) {
+                try {
+                    sc.getMethod("destroyDisplay", IBinder.class).invoke(null, display);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (reader != null) reader.close();
         }
     }
 
