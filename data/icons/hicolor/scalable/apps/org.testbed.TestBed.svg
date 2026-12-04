@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="256" height="256">
+  <!-- Test Bed: a PC and a phone, linked both ways. Lavender #8B85FF
+       outlines (3 wide, round ends) on navy #1F1D3A, after the Gym app's
+       launcher icon (0.1.6). The paths match the phone app's adaptive icon
+       (android-helper/res/drawable/ic_launcher_foreground.xml); build.sh
+       makes every other size and format from this file. -->
+  <rect width="108" height="108" rx="24" fill="#1F1D3A"/>
+  <g fill="none" stroke="#8B85FF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Monitor, open where the phone stands in front of its corner -->
+    <path d="M68,41.5V39A3,3 0,0 0,65,36H33A3,3 0,0 0,30,39V59A3,3 0,0 0,33,62H58"/>
+    <!-- Stand and base -->
+    <path d="M49,62V69 M42,69H56"/>
+    <!-- Two-way arrows on its screen -->
+    <path d="M36,45H54 M50.5,41.5L54,45L50.5,48.5"/>
+    <path d="M55,53H37 M40.5,49.5L37,53L40.5,56.5"/>
+    <!-- Phone -->
+    <path d="M66,45H76A3,3 0,0 1,79,48V70A3,3 0,0 1,76,73H66A3,3 0,0 1,63,70V48A3,3 0,0 1,66,45Z M69.5,68.5H72.5"/>
+  </g>
+</svg>

@@ -83,6 +83,9 @@ jobs:
           cp -r /clang64/share/glib-2.0/schemas "$out/share/glib-2.0/"
           glib-compile-schemas "$out/share/glib-2.0/schemas"
           cp -r /clang64/share/icons/Adwaita /clang64/share/icons/hicolor "$out/share/icons/"
+          # Test Bed's own icon, for its windows (looked up by the app's id).
+          cp -r data/icons/hicolor/. "$out/share/icons/hicolor/"
+          gtk4-update-icon-cache -q -f "$out/share/icons/hicolor" || true
           gtk4-update-icon-cache -q -f "$out/share/icons/Adwaita" || true
           cat > "$out/README.txt" <<'EOF'
           Test Bed for Windows

@@ -36,6 +36,7 @@ WizardStyle=modern
 ; The share service keeps its files open; close it to replace them.
 CloseApplications=force
 UninstallDisplayIcon={app}\bin\test-bed.exe
+SetupIconFile=..\..\data\icons\test-bed.ico
 UninstallDisplayName=Test Bed
 
 [Tasks]

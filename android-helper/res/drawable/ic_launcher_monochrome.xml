@@ -1,0 +1,9 @@
+<!-- A PC and a phone, linked both ways: data/icons/org.testbed.TestBed.svg
+     (white: Android 13+ tints it for themed icons). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="3"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M68,41.5V39A3,3 0,0 0,65,36H33A3,3 0,0 0,30,39V59A3,3 0,0 0,33,62H58 M49,62V69 M42,69H56 M36,45H54 M50.5,41.5L54,45L50.5,48.5 M55,53H37 M40.5,49.5L37,53L40.5,56.5 M66,45H76A3,3 0,0 1,79,48V70A3,3 0,0 1,76,73H66A3,3 0,0 1,63,70V48A3,3 0,0 1,66,45Z M69.5,68.5H72.5"/>
+</vector>

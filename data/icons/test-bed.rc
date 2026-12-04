@@ -1,0 +1,2 @@
+// The Windows exe's icon (app/build.rs).
+1 ICON "test-bed.ico"

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.androidcontroller.keeper"
-    android:versionCode="13"
-    android:versionName="0.11.2">
+    android:versionCode="14"
+    android:versionName="0.11.3">
 
     <!-- Target 28 on purpose: since Android 10, only apps targeting 28 or lower
          may switch Wi-Fi off and on (WifiManager.setWifiEnabled), which is how
@@ -33,7 +33,7 @@
 
     <application
         android:label="Test Bed"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
         android:allowBackup="false">
 
         <activity

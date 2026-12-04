@@ -185,6 +185,10 @@ if it hasn't been. It needs rustup's `aarch64-linux-android` and
 After a change, copy `build/test-bed.apk` to `dist/`: the PC app ships that
 file and offers it to phones.
 
+The launcher icon is the adaptive vector in `res/drawable` and, for Android
+6 and 7, `res/mipmap-*/ic_launcher.png`, made by `data/icons/build.sh` from
+the same drawing as the PC app's icon.
+
 `android-helper/shot.sh` builds `dist/test-bed-shot.jar` from
 `shot/Shot.java`: the PC app pushes it and runs it with `app_process` for
 the Screenshot button, so apps that block screenshots (FLAG_SECURE) are

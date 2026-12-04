@@ -61,6 +61,9 @@ fn start() -> Result<(adw::Application, Vec<String>, Option<String>), glib::Exit
     });
     // Before anything else starts: a Test Bed already running takes it.
     let app = adw::Application::builder().application_id(APP_ID).build();
+    // Every window's icon (data/icons): from the icon theme, where the
+    // package installs it under the app's id.
+    app.connect_startup(|_| gtk::Window::set_default_icon_name(APP_ID));
     if let Some(fp) = &connect
         && app.register(None::<&gtk::gio::Cancellable>).is_ok()
         && app.is_remote()
