@@ -334,6 +334,13 @@ fn attach_scroll(w: &gtk::Widget, input: &Rc<SlotInput>) {
     w.add_controller(scroll);
 }
 
+/// Keys left to the desktop: Page Up is this PC's screenshot key, so it is
+/// never sent to a phone or a remote PC (a screenshot can then be taken
+/// while Test Bed has the keyboard).
+pub(crate) fn desktop_key(key: gdk::Key) -> bool {
+    matches!(key, gdk::Key::Page_Up)
+}
+
 fn is_modifier(key: gdk::Key) -> bool {
     use gdk::Key;
     matches!(
@@ -373,6 +380,9 @@ fn attach_keys(w: &gtk::Widget, input: &Rc<SlotInput>) {
     {
         let input = input.clone();
         keys.connect_key_pressed(move |_, keyval, _, state| {
+            if desktop_key(keyval) {
+                return gtk::glib::Propagation::Stop;
+            }
             if !raw && is_modifier(keyval) {
                 // Sent as meta state on the keys they modify.
                 return gtk::glib::Propagation::Proceed;
@@ -398,6 +408,9 @@ fn attach_keys(w: &gtk::Widget, input: &Rc<SlotInput>) {
     {
         let input = input.clone();
         keys.connect_key_released(move |_, keyval, _, state| {
+            if desktop_key(keyval) {
+                return;
+            }
             let Some(code) = keycode_for(keyval.to_lower().into_glib()) else { return };
             if input.pressed.borrow_mut().remove(&code).is_some() {
                 input.key(KeyAction::Up, code, metastate(state.bits()));

@@ -31,10 +31,14 @@ pub enum StreamEvent {
     /// Stream (re)started with this geometry.
     Info { monitor: String, width: u32, height: u32, fps: u32, target: Target },
     Frame { data: Vec<u8>, keyframe: bool, capture_us: u64, host_us: u32 },
-    /// The floated window moved or was resized: input lands here now.
+    /// The streamed monitor or floated window moved, was resized, or the
+    /// layout around it changed: input lands here now.
     Moved(Target),
     Error(String),
 }
+
+/// How often the streamed monitor's place in the layout is looked up.
+const LAYOUT_CHECK: Duration = Duration::from_secs(1);
 
 /// Effective settings: client request over host config.
 #[derive(Debug, Clone, PartialEq)]
@@ -103,7 +107,8 @@ fn run(cfg: &HostConfig, mut settings: StreamSettings, ctrl: &StreamControl, tx:
         if eff.monitor.as_deref().is_some_and(|w| w != "auto" && !w.is_empty() && w != mon.info.name) {
             tracing::warn!("monitor {:?} not found, streaming {}", eff.monitor, mon.info.name);
         }
-        let target = monitors::target(&mons, mon);
+        let mut target = monitors::target(&mons, mon);
+        let mut layout_checked = Instant::now();
         let name = mon.info.name.clone();
         if !cap.output_names().contains(&name) {
             cap = Capturer::connect()?; // output list changed
@@ -137,6 +142,22 @@ fn run(cfg: &HostConfig, mut settings: StreamSettings, ctrl: &StreamControl, tx:
             }
             if ctrl.sharp.load(Ordering::Relaxed) != eff.sharp {
                 continue 'outer;
+            }
+            // Monitors come and go (Float's virtual one among them), which
+            // changes the layout input is mapped across.
+            if cfg!(unix) && layout_checked.elapsed() >= LAYOUT_CHECK {
+                layout_checked = Instant::now();
+                if let Ok(mons) = monitors::list() {
+                    if let Some(m) = mons.iter().find(|m| m.info.name == name) {
+                        let now = monitors::target(&mons, m);
+                        if now != target {
+                            target = now;
+                            if tx.send(StreamEvent::Moved(target)).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
             }
             // Frame-rate cap with slack: a frame is encoded as soon as it
             // arrives unless it comes much sooner than the target interval, so

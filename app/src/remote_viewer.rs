@@ -1431,6 +1431,9 @@ impl Viewer {
                 if !v.root.is_mapped() || !v.selected.get() {
                     return glib::Propagation::Proceed;
                 }
+                if crate::mirror::desktop_key(keyval) {
+                    return glib::Propagation::Stop;
+                }
                 if state.contains(CHORD) && v.chord(keyval) {
                     v.state.borrow_mut().swallowed.insert(keycode);
                     return glib::Propagation::Stop;
@@ -1448,8 +1451,11 @@ impl Viewer {
         }
         {
             let weak = Rc::downgrade(self);
-            keys.connect_key_released(move |_, _, keycode, _| {
+            keys.connect_key_released(move |_, keyval, keycode, _| {
                 let Some(v) = weak.upgrade() else { return };
+                if crate::mirror::desktop_key(keyval) {
+                    return;
+                }
                 if v.state.borrow_mut().swallowed.remove(&keycode) {
                     return;
                 }

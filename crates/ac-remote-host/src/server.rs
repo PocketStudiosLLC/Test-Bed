@@ -398,7 +398,9 @@ impl Host {
             }
             other => anyhow::bail!("expected Hello, got {other:?}"),
         };
-        let monitors: Vec<_> = crate::monitors::list().map(|m| m.into_iter().map(|m| m.info).collect()).unwrap_or_default();
+        let monitors: Vec<_> = crate::monitors::list()
+            .map(|m| m.into_iter().map(|m| m.info).filter(|m| !crate::monitors::is_float_output(&m.name)).collect())
+            .unwrap_or_default();
         let welcome = HostMsg::Welcome { version: ac_remote::PROTOCOL_VERSION, host_name: self.name.clone(), monitors };
         let extras = (HostExtras { os: std::env::consts::OS.into() }, HostFeatures { float_window: true, sharp_text: true });
         write_msg_extra(&mut send, &welcome, &extras).await?;
@@ -473,6 +475,9 @@ impl Host {
         // input lands.
         let float = Arc::new(Mutex::new(None::<Arc<StreamControl>>));
         let float_target = Arc::new(Mutex::new(None::<crate::input::Target>));
+        // The floated window's virtual monitor, if it has one (dropped last,
+        // after the stream: see `StopFloat`).
+        let staged = Arc::new(Mutex::new(None::<crate::window::Stage>));
         struct StopFloat(Arc<Mutex<Option<Arc<StreamControl>>>>);
         impl Drop for StopFloat {
             fn drop(&mut self) {
@@ -528,7 +533,12 @@ impl Host {
                             let _ = out_tx.send(HostMsg::Error { text: text.clone() });
                             anyhow::bail!("stream failed: {text}");
                         }
-                        StreamEvent::Moved(_) => {}
+                        StreamEvent::Moved(target) => {
+                            if let Some(i) = host.injector.lock().unwrap().as_mut() {
+                                i.set_target(target);
+                            }
+                            *host.drop_target.lock().unwrap() = Some(target);
+                        }
                     }
                 }
                 anyhow::Ok(())
@@ -657,26 +667,36 @@ impl Host {
                         ClientMsg::Float { window } => {
                             stop_float(&float, &float_target);
                             put_back = None;
+                            let previous = staged.lock().unwrap().take();
                             // The monitor the viewer watches: the floated window leaves it.
                             let streamed = host.session.lock().unwrap().as_ref().filter(|s| s.id == id).and_then(|s| s.stream.as_ref().map(|t| t.0.clone()));
-                            let found = tokio::task::spawn_blocking(move || -> Result<crate::window::Window> {
+                            let found = tokio::task::spawn_blocking(move || -> Result<(crate::window::Window, Option<crate::window::Stage>)> {
+                                drop(previous); // the window floated before goes home first
                                 let w = match window {
                                     Some(id) => crate::window::info(id).ok_or_else(|| anyhow::anyhow!("the window closed")),
                                     None => crate::window::foreground(),
                                 }?;
+                                // Best: a monitor of its own, where nothing covers it.
+                                match crate::window::stage(w.id) {
+                                    Ok(stage) => return Ok((w, Some(stage))),
+                                    Err(e) => tracing::info!("no virtual monitor for {:?} ({e:#}): floating it in place", w.title),
+                                }
                                 match crate::window::move_aside(w.id, streamed.as_deref()) {
                                     Ok(Some(to)) => tracing::info!("moved {:?} to monitor {to} to float it", w.title),
                                     Ok(None) => {}
                                     Err(e) => tracing::info!("couldn't move {:?} to another monitor: {e:#}", w.title),
                                 }
-                                Ok(w)
+                                Ok((w, None))
                             })
                             .await?;
                             match found {
-                                Ok(w) => {
+                                Ok((w, stage)) => {
                                     floated = Some(w.id);
                                     let sharp = ctrl.sharp.load(Ordering::Relaxed);
-                                    start_float(&host, &conn, w.id, sharp, &float, &float_target, &out_tx, &bytes_float);
+                                    let output = stage.as_ref().map(|s| s.output.clone());
+                                    *staged.lock().unwrap() = stage;
+                                    let how = FloatSource { window: w.id, title: w.title, output };
+                                    start_float(&host, &conn, how, sharp, &float, &float_target, &staged, &out_tx, &bytes_float);
                                 }
                                 Err(e) => {
                                     floated = None;
@@ -688,6 +708,10 @@ impl Host {
                             stop_float(&float, &float_target);
                             floated = None;
                             put_back = None;
+                            let previous = staged.lock().unwrap().take();
+                            if previous.is_some() {
+                                tokio::task::spawn_blocking(move || drop(previous)).await?;
+                            }
                         }
                         ClientMsg::FocusFloat { on } => {
                             let (want, back) = (floated, put_back);
@@ -924,35 +948,72 @@ fn stop_float(float: &Mutex<Option<Arc<StreamControl>>>, target: &Mutex<Option<c
     *target.lock().unwrap() = None;
 }
 
-/// Streams window `id` beside the monitor, in datagrams of its own.
+/// What Float streams: window `window`, or (with `output`) the virtual
+/// monitor it sits alone on.
+struct FloatSource {
+    window: u64,
+    title: String,
+    output: Option<String>,
+}
+
+/// How often a floated window on a virtual monitor is checked for being
+/// closed (the monitor's stream carries on regardless).
+const FLOAT_ALIVE_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Streams the floated window beside the monitor, in datagrams of its own.
 #[allow(clippy::too_many_arguments)]
 fn start_float(
     host: &Arc<Host>,
     conn: &Conn,
-    id: u64,
+    source: FloatSource,
     sharp: bool,
     float: &Arc<Mutex<Option<Arc<StreamControl>>>>,
     target: &Arc<Mutex<Option<crate::input::Target>>>,
+    staged: &Arc<Mutex<Option<crate::window::Stage>>>,
     out_tx: &mpsc::UnboundedSender<HostMsg>,
     bytes_sent: &Arc<AtomicU64>,
 ) {
     let ctrl = Arc::new(StreamControl { sharp: AtomicBool::new(sharp), ..Default::default() });
     *float.lock().unwrap() = Some(ctrl.clone());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    stream::spawn_window(host.config.clone(), id, ctrl.clone(), tx);
-    let (conn, float, target, out_tx, bytes_sent) = (conn.clone(), float.clone(), target.clone(), out_tx.clone(), bytes_sent.clone());
+    let id = source.window;
+    match &source.output {
+        // The whole virtual monitor: the window, its menus and its dialogs.
+        Some(output) => {
+            let settings = ac_remote::proto::StreamSettings { monitor: Some(output.clone()), ..Default::default() };
+            stream::spawn(host.config.clone(), settings, ctrl.clone(), tx);
+        }
+        None => stream::spawn_window(host.config.clone(), id, ctrl.clone(), tx),
+    }
+    let on_monitor = source.output.is_some();
+    let (conn, float, target, staged, out_tx, bytes_sent) = (conn.clone(), float.clone(), target.clone(), staged.clone(), out_tx.clone(), bytes_sent.clone());
     tokio::spawn(async move {
         let mut frame_id: u32 = 0;
         // Only while this is still the floated window's stream.
         let current = |float: &Mutex<Option<Arc<StreamControl>>>| float.lock().unwrap().as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctrl));
-        while let Some(ev) = rx.recv().await {
+        let mut alive = tokio::time::interval(FLOAT_ALIVE_CHECK);
+        loop {
+            let ev = tokio::select! {
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                _ = alive.tick(), if on_monitor => {
+                    let open = tokio::task::spawn_blocking(move || crate::window::info(id).is_some()).await.unwrap_or(true);
+                    if open {
+                        continue;
+                    }
+                    StreamEvent::Error("the window closed".into())
+                }
+            };
             if !current(&float) {
                 break;
             }
             match ev {
                 StreamEvent::Info { monitor, width, height, target: t, .. } => {
                     *target.lock().unwrap() = Some(t);
-                    let _ = out_tx.send(HostMsg::Floating { window: id, title: monitor, width, height });
+                    let title = if on_monitor { source.title.clone() } else { monitor };
+                    let _ = out_tx.send(HostMsg::Floating { window: id, title, width, height });
                 }
                 StreamEvent::Moved(t) => *target.lock().unwrap() = Some(t),
                 StreamEvent::Frame { data, keyframe, capture_us, host_us } => {
@@ -967,10 +1028,21 @@ fn start_float(
                     }
                 }
                 StreamEvent::Error(text) => {
-                    let mut f = float.lock().unwrap();
-                    if f.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctrl)) {
-                        *f = None;
-                        *target.lock().unwrap() = None;
+                    {
+                        let mut f = float.lock().unwrap();
+                        if f.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctrl)) {
+                            ctrl.stop.store(true, Ordering::Relaxed);
+                            *f = None;
+                            *target.lock().unwrap() = None;
+                        }
+                    }
+                    // Its virtual monitor goes too.
+                    let gone = {
+                        let mut s = staged.lock().unwrap();
+                        if s.as_ref().is_some_and(|s| s.window == id) { s.take() } else { None }
+                    };
+                    if gone.is_some() {
+                        let _ = tokio::task::spawn_blocking(move || drop(gone)).await;
                     }
                     let _ = out_tx.send(HostMsg::FloatEnded { window: id, text });
                     return;

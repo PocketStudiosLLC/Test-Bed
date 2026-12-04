@@ -85,11 +85,22 @@ fn parse(json: &[u8]) -> Result<Vec<Monitor>> {
         .collect())
 }
 
+/// Names of the virtual monitors Float makes ([`crate::window::stage`]).
+pub const FLOAT_PREFIX: &str = "TBF-";
+
+/// A virtual monitor holding a floated window: never the PC's own screen.
+pub fn is_float_output(name: &str) -> bool {
+    name.starts_with(FLOAT_PREFIX)
+}
+
 /// Pick a monitor by name, falling back to the focused one, then the first.
+/// Only asked for by name is a floated window's virtual monitor picked.
 pub fn select<'a>(mons: &'a [Monitor], want: Option<&str>) -> Option<&'a Monitor> {
+    let real = |m: &&Monitor| !is_float_output(&m.info.name);
     want.filter(|w| !w.is_empty() && *w != "auto")
         .and_then(|w| mons.iter().find(|m| m.info.name == w))
-        .or_else(|| mons.iter().find(|m| m.info.focused))
+        .or_else(|| mons.iter().filter(real).find(|m| m.info.focused))
+        .or_else(|| mons.iter().find(real))
         .or_else(|| mons.first())
 }
 

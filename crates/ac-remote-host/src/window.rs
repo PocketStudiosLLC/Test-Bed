@@ -35,7 +35,36 @@ impl Window {
     }
 }
 
-pub use imp::{focus, foreground, info};
+pub use imp::{focus, foreground, info, remove_leftover_stages};
+
+/// Float as an external monitor: the window alone on a virtual monitor of its
+/// own (a headless Hyprland output the size of the window), which is what the
+/// viewer's Float window then shows. Nothing on the PC's real screens can
+/// cover it or take its clicks, and its menus and dialogs show too.
+///
+/// Dropping it puts the window back on the workspace it came from and removes
+/// the monitor. Hyprland only; elsewhere [`stage`] fails and the window
+/// floats in place.
+pub struct Stage {
+    /// The virtual monitor's output name (`TBF-1`).
+    pub output: String,
+    pub window: u64,
+    /// The workspace the window was on.
+    home: Option<i64>,
+    /// Maximised by [`stage`] (and so un-maximised when put back).
+    maximised: bool,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        imp::unstage(self);
+    }
+}
+
+/// Puts window `id` alone on a new virtual monitor (see [`Stage`]).
+pub fn stage(id: u64) -> Result<Stage> {
+    imp::stage(id)
+}
 
 /// With more than one monitor, moves window `id` off the monitor being
 /// streamed (`streamed`, or the focused one) onto another, so that a floated
@@ -81,6 +110,15 @@ mod imp {
         class: String,
         #[serde(default = "yes")]
         mapped: bool,
+        #[serde(default)]
+        workspace: Option<HyprWorkspace>,
+        /// 0 = not fullscreen (a number on recent Hyprland, a bool before).
+        #[serde(default)]
+        fullscreen: serde_json::Value,
+    }
+
+    fn is_fullscreen(v: &serde_json::Value) -> bool {
+        v.as_i64().map(|n| n != 0).or_else(|| v.as_bool()).unwrap_or(false)
     }
 
     fn yes() -> bool {
@@ -132,11 +170,15 @@ mod imp {
         c.filter(|c| c.mapped).and_then(to_window).context("no window is in front")
     }
 
-    /// The window `id`, if it is still open.
-    pub fn info(id: u64) -> Option<Window> {
+    fn client(id: u64) -> Option<HyprClient> {
         let json = hyprctl(&["-j", "clients"]).ok()?;
         let clients: Vec<HyprClient> = serde_json::from_slice(&json).ok()?;
-        clients.into_iter().filter(|c| c.mapped).find(|c| address(&c.address) == Some(id)).and_then(to_window)
+        clients.into_iter().filter(|c| c.mapped).find(|c| address(&c.address) == Some(id))
+    }
+
+    /// The window `id`, if it is still open.
+    pub fn info(id: u64) -> Option<Window> {
+        client(id).and_then(to_window)
     }
 
     /// A monitor's size in the desktop layout's units (logical on Hyprland).
@@ -147,6 +189,136 @@ mod imp {
     #[derive(Deserialize)]
     struct HyprWorkspace {
         id: i64,
+    }
+
+    /// Between the real screens and a virtual monitor, so the pointer of
+    /// someone at the PC can't wander onto it.
+    const STAGE_GAP: i32 = 200;
+
+    /// The workspace shown on monitor `name`, once it has one.
+    fn active_workspace(name: &str) -> Option<i64> {
+        let json = hyprctl(&["-j", "monitors"]).ok()?;
+        let mons: Vec<HyprMonitorWs> = serde_json::from_slice(&json).ok()?;
+        mons.into_iter().find(|m| m.name == name).map(|m| m.active_workspace.id)
+    }
+
+    fn maximise(id: u64, on: bool) -> Result<()> {
+        let action = if on { "set" } else { "unset" };
+        // Lua-configured Hyprland only: the older form acts on the focused
+        // window alone.
+        let lua = format!("hl.dsp.window.fullscreen({{ mode = \"maximized\", action = \"{action}\", window = \"address:0x{id:x}\" }})");
+        let out = hyprctl(&["dispatch", &lua])?;
+        let text = String::from_utf8_lossy(&out);
+        anyhow::ensure!(text.trim().eq_ignore_ascii_case("ok"), "maximising the window: {}", text.trim());
+        Ok(())
+    }
+
+    fn move_to_workspace(id: u64, ws: i64) -> Result<()> {
+        let addr = format!("address:0x{id:x}");
+        dispatch(
+            &format!("hl.dsp.window.move({{ workspace = \"{ws}\", window = \"{addr}\", follow = false }})"),
+            &["movetoworkspacesilent", &format!("{ws},{addr}")],
+            "moving the window",
+        )
+    }
+
+    pub fn stage(id: u64) -> Result<super::Stage> {
+        use ac_monitor::hypr;
+        use crate::monitors::{is_float_output, FLOAT_PREFIX};
+
+        anyhow::ensure!(hypr::available(), "not a Hyprland session");
+        let c = client(id).context("the window closed")?;
+        let home = c.workspace.as_ref().map(|w| w.id);
+        let was_fullscreen = is_fullscreen(&c.fullscreen);
+        let win = to_window(c).context("the window closed")?;
+
+        let mons = crate::monitors::list()?;
+        let (cx, cy) = (win.x + win.width as i32 / 2, win.y + win.height as i32 / 2);
+        let on = mons.iter().find(|m| cx >= m.info.x && cy >= m.info.y && cx < m.info.x + m.logical_w as i32 && cy < m.info.y + m.logical_h as i32);
+        // The same scale as the screen it was on, so its text stays as sharp.
+        let scale = on.map_or(1.0, |m| m.info.width as f64 / m.logical_w.max(1) as f64);
+        let scale = if (0.5..=4.0).contains(&scale) { (scale * 100.0).round() / 100.0 } else { 1.0 };
+        let even = |v: u32| v & !1;
+        let (lw, lh) = (even(win.width.clamp(320, 7680)), even(win.height.clamp(240, 4320)));
+        let real = mons.iter().filter(|m| !is_float_output(&m.info.name));
+        let right = real.clone().map(|m| m.info.x + m.logical_w as i32).max().unwrap_or(0);
+        let top = real.map(|m| m.info.y).min().unwrap_or(0);
+        let position = format!("{}x{top}", right + STAGE_GAP);
+        let taken: Vec<String> = mons.iter().map(|m| m.info.name.clone()).collect();
+        let output = (1..).map(|n| format!("{FLOAT_PREFIX}{n}")).find(|n| !taken.contains(n)).unwrap();
+
+        let px = |v: u32| even((v as f64 * scale).round() as u32);
+        let rule = hypr::monitor_rule(&output, px(lw), px(lh), 60, &position, scale);
+        let created = hypr::create(&output, &rule).or_else(|e| {
+            if scale == 1.0 {
+                return Err(e);
+            }
+            tracing::info!("virtual monitor at scale {scale}: {e:#}; using scale 1");
+            hypr::create(&output, &hypr::monitor_rule(&output, lw, lh, 60, &position, 1.0))
+        });
+        // From here on, dropping the stage removes the monitor again.
+        let mut stage = super::Stage { output: output.clone(), window: id, home, maximised: false };
+        created.context("making a virtual monitor")?;
+
+        // The new monitor gets a workspace of its own (Omarchy may renumber it).
+        let mut ws = None;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            ws = active_workspace(&output).filter(|&w| w > 0);
+            if ws.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let ws = active_workspace(&output).filter(|&w| w > 0).or(ws).context("the virtual monitor has no workspace")?;
+        move_to_workspace(id, ws)?;
+        // Filling the monitor, tiled or floating.
+        if !was_fullscreen {
+            match maximise(id, true) {
+                Ok(()) => stage.maximised = true,
+                Err(e) => tracing::debug!("{e:#}"),
+            }
+        }
+        // Wait until Hyprland has it there, so the stream starts on it.
+        for _ in 0..20 {
+            if client(id).and_then(|c| c.workspace).is_some_and(|w| w.id == ws) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        tracing::info!("floating {:?} on virtual monitor {output} ({lw}x{lh} at scale {scale})", win.title);
+        Ok(stage)
+    }
+
+    pub fn unstage(s: &super::Stage) {
+        if client(s.window).is_some() {
+            if s.maximised {
+                let _ = maximise(s.window, false);
+            }
+            if let Some(home) = s.home {
+                if let Err(e) = move_to_workspace(s.window, home) {
+                    tracing::info!("putting the floated window back: {e:#}");
+                }
+            }
+        }
+        if let Err(e) = ac_monitor::hypr::remove(&s.output) {
+            tracing::warn!("removing virtual monitor {}: {e:#}", s.output);
+        }
+    }
+
+    /// Virtual monitors left by a crash: their windows go back to the real
+    /// screens when the monitor goes.
+    pub fn remove_leftover_stages() {
+        if !ac_monitor::hypr::available() {
+            return;
+        }
+        let Ok(mons) = ac_monitor::hypr::monitors() else { return };
+        for m in mons.iter().filter(|m| crate::monitors::is_float_output(&m.name)) {
+            match ac_monitor::hypr::remove(&m.name) {
+                Ok(()) => tracing::info!("removed leftover virtual monitor {}", m.name),
+                Err(e) => tracing::warn!("removing leftover virtual monitor {}: {e:#}", m.name),
+            }
+        }
     }
 
     #[derive(Deserialize)]
@@ -291,6 +463,16 @@ mod imp {
     pub fn info(id: u64) -> Option<Window> {
         describe(hwnd(id))
     }
+
+    /// Windows can't make a monitor without a display driver: the window
+    /// floats in place.
+    pub fn stage(_id: u64) -> Result<super::Stage> {
+        bail!("virtual monitors need Hyprland")
+    }
+
+    pub fn unstage(_s: &super::Stage) {}
+
+    pub fn remove_leftover_stages() {}
 
     /// Brings `id` to the front. Windows lets only the foreground's own
     /// thread do that freely, so this thread joins its input for a moment.

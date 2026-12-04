@@ -2680,10 +2680,42 @@ async fn sample_perf(
     }
 }
 
-/// Saves a full-resolution screenshot (PNG) from the phone.
+/// The secure-window screenshot program (`android-helper/shot.sh`).
+const SHOT_JAR: &[u8] = include_bytes!("../../../android-helper/dist/test-bed-shot.jar");
+const SHOT_JAR_DEVICE: &str = "/data/local/tmp/test-bed-shot.jar";
+
+/// Saves a full-resolution screenshot (PNG) from the phone. Apps that block
+/// screenshots (FLAG_SECURE) are captured too where Android lets the shell
+/// user ask for secure layers; elsewhere this falls back to `screencap`,
+/// which shows those apps black.
 async fn screencap(adb: &AdbClient, serial: &str, path: &std::path::Path) -> Result<(), String> {
+    let png = match secure_shot(adb, serial).await {
+        Ok(png) => png,
+        Err(e) => {
+            tracing::debug!("secure screenshot of {serial}: {e}; using screencap");
+            read_png(adb, serial, "exec:screencap -p").await?
+        }
+    };
+    tokio::fs::write(path, &png).await.map_err(|e| e.to_string())
+}
+
+/// Pushes and runs `Shot.java` with app_process: the display's own pixels,
+/// secure layers included.
+async fn secure_shot(adb: &AdbClient, serial: &str) -> Result<Vec<u8>, String> {
+    let mut sync = adb.sync(serial).await.map_err(|e| e.to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), sync.send(SHOT_JAR_DEVICE, 0o100644, 0, SHOT_JAR, |_| {}))
+        .await
+        .map_err(|_| "push timed out".to_owned())?
+        .map_err(|e| e.to_string())?;
+    let _ = sync.quit().await;
+    let cmd = format!("exec:CLASSPATH={SHOT_JAR_DEVICE} app_process / org.androidcontroller.shot.Shot 2>/dev/null");
+    read_png(adb, serial, &cmd).await
+}
+
+/// Runs `service` and expects a PNG on its output.
+async fn read_png(adb: &AdbClient, serial: &str, service: &str) -> Result<Vec<u8>, String> {
     use tokio::io::AsyncReadExt;
-    let mut s = adb.open_service(serial, "exec:screencap -p").await.map_err(|e| e.to_string())?;
+    let mut s = adb.open_service(serial, service).await.map_err(|e| e.to_string())?;
     let mut png = Vec::new();
     tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut png))
         .await
@@ -2693,7 +2725,7 @@ async fn screencap(adb: &AdbClient, serial: &str, path: &std::path::Path) -> Res
         let text = String::from_utf8_lossy(&png[..png.len().min(200)]).trim().to_owned();
         return Err(if text.is_empty() { "the phone sent no image".into() } else { text });
     }
-    tokio::fs::write(path, &png).await.map_err(|e| e.to_string())
+    Ok(png)
 }
 
 /// Appends to a test run file (best effort: a full disk must not stop the run).

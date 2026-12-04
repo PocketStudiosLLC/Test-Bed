@@ -205,6 +205,8 @@ async fn run(listen: Option<String>) -> Result<()> {
         bail!("sharing is already running (control socket {})", ac_remote::paths::host_control_socket().display());
     }
     let host = Host::new(cfg)?;
+    // A crash while floating leaves a virtual monitor behind.
+    tokio::task::spawn_blocking(ac_remote_host::window::remove_leftover_stages);
     if let Err(e) = host.init_input() {
         tracing::error!("input injection disabled: {e:#}");
     }

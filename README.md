@@ -59,7 +59,8 @@ Both PCs run Test Bed on the same local network.
    **Show all**.
 
 While the remote PC has the keyboard, every key goes to it, Super shortcuts
-included. Ctrl+Alt+Shift with **Q** releases (click the picture to take it back),
+included, except Page Up: Test Bed never sends Page Up to a PC or a phone, so
+it stays free for this PC's screenshot shortcut. Ctrl+Alt+Shift with **Q** releases (click the picture to take it back),
 **F** toggles fullscreen, **D** disconnects, **S** switches sides, **R**
 reconnects, **W** floats the window in front, and **1–9** switch monitors. The remote PC's sound is muted at
 first; the speaker button next to **Switch sides** plays it on this PC.
@@ -78,9 +79,14 @@ for each file taken. The PC needs a Test Bed newer than 2.5 to share its files.
 
 **Float** takes the window in front on the PC (PowerShell full screen, say)
 and shows it in a window of its own on this PC, which tiles beside your other
-apps on Hyprland. The PC streams just that window, so it stays live while the
-PC tab shows something else there. Keys and clicks in the float window bring
-that window to the front on the PC. Using the PC tab again puts back the
+apps on Hyprland. On a Hyprland PC it works like an external monitor: the
+window moves alone onto a virtual monitor of its own (beside the PC's real
+screens, the size the window was), and the float window shows that monitor,
+menus and dialogs included. Nothing open on the PC's own screens can cover it
+or take its clicks, and it goes back where it was when the float closes (that
+needs a Test Bed newer than 2.6.2 on the PC). A Windows PC streams just that
+window, in place. Either way it stays live while the PC tab shows something
+else. Keys and clicks in the float window focus that window on the PC. Using the PC tab again puts back the
 window that was in front before. Hyprland's shortcuts stay with this PC in
 the float window. Its toolbar has Fullscreen, a camera button that saves
 just that window as a PNG in Pictures/Screenshots, and Close, which stops the
@@ -205,7 +211,8 @@ no tile, and a welcome page shows while no phone is added.
 - **Install, launch, stop, clear data, uninstall** on all connected phones
   at once. Choose an APK (its package fills in) or pick an installed app.
   Each tile shows ✓ or ✗ with the phone's reason.
-- **Screenshot** at full resolution, and **Record**
+- **Screenshot** at full resolution (over ADB, apps that block screenshots
+  are captured too where Android allows it: Android 10 and 11 do), and **Record**
   every phone into MP4 files. Recordings are made on the
   PC from the mirror stream, so there is no time limit and phones without
   ADB record too.

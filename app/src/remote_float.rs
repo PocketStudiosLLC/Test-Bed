@@ -1,11 +1,16 @@
 //! Float: one window of the remote PC in a window of its own on this PC, so
 //! it tiles beside local apps (on Hyprland like any other window) while the
-//! PC tab goes on showing that PC's screen. The host streams just that
-//! window, even while other windows cover it there.
+//! PC tab goes on showing that PC's screen.
 //!
-//! Keys and clicks here go to the floated window: the host brings it to the
-//! front first, and puts back the window that was in front once the PC tab's
-//! viewer is used again (see `Viewer::remote_focus`). Hyprland's own
+//! A Hyprland host treats it as an external monitor: the window goes alone
+//! onto a virtual monitor of its own, and that monitor is what shows here, so
+//! nothing open on the PC's own screens covers it or takes its clicks (and
+//! its menus and dialogs show too). It goes back where it was when the float
+//! closes. A Windows host streams just the window, in place.
+//!
+//! Keys and clicks here go to the floated window: the host focuses it first,
+//! and puts back the window that was in front once the PC tab's viewer is
+//! used again (see `Viewer::remote_focus`). Hyprland's own
 //! shortcuts stay with this PC here, unlike in the viewer.
 //!
 //! Its toolbar: the window's title, Fullscreen, Screenshot (of this window
@@ -358,8 +363,11 @@ impl FloatWindow {
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let weak = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, _, keycode, _| {
+            keys.connect_key_pressed(move |_, keyval, keycode, _| {
                 let Some(f) = weak.upgrade() else { return glib::Propagation::Proceed };
+                if crate::mirror::desktop_key(keyval) {
+                    return glib::Propagation::Stop;
+                }
                 let Some(code) = evdev_from_gtk(keycode) else { return glib::Propagation::Proceed };
                 f.take_focus();
                 // Held keys repeat on the PC itself.
@@ -371,8 +379,11 @@ impl FloatWindow {
         }
         {
             let weak = Rc::downgrade(self);
-            keys.connect_key_released(move |_, _, keycode, _| {
+            keys.connect_key_released(move |_, keyval, keycode, _| {
                 let Some(f) = weak.upgrade() else { return };
+                if crate::mirror::desktop_key(keyval) {
+                    return;
+                }
                 if let Some(code) = evdev_from_gtk(keycode)
                     && f.keys.borrow_mut().remove(&code)
                 {

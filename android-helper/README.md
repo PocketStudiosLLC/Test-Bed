@@ -185,6 +185,12 @@ if it hasn't been. It needs rustup's `aarch64-linux-android` and
 After a change, copy `build/test-bed.apk` to `dist/`: the PC app ships that
 file and offers it to phones.
 
+`android-helper/shot.sh` builds `dist/test-bed-shot.jar` from
+`shot/Shot.java`: the PC app pushes it and runs it with `app_process` for
+the Screenshot button, so apps that block screenshots (FLAG_SECURE) are
+captured too, at the phone's full resolution. Where Android won't give the
+shell user secure layers, Test Bed falls back to `screencap`.
+
 The app targets SDK 28 on purpose: since Android 10 only apps targeting 28
 or lower may switch Wi-Fi off and on, which the watchdog needs. (It also
 keeps screen capture and file access simple on the older phones that use
