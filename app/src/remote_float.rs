@@ -365,7 +365,7 @@ impl FloatWindow {
             let weak = Rc::downgrade(self);
             keys.connect_key_pressed(move |_, keyval, keycode, _| {
                 let Some(f) = weak.upgrade() else { return glib::Propagation::Proceed };
-                if crate::mirror::desktop_key(keyval) {
+                if crate::remote_viewer::desktop_key(keyval) {
                     return glib::Propagation::Stop;
                 }
                 let Some(code) = evdev_from_gtk(keycode) else { return glib::Propagation::Proceed };
@@ -381,7 +381,7 @@ impl FloatWindow {
             let weak = Rc::downgrade(self);
             keys.connect_key_released(move |_, keyval, keycode, _| {
                 let Some(f) = weak.upgrade() else { return };
-                if crate::mirror::desktop_key(keyval) {
+                if crate::remote_viewer::desktop_key(keyval) {
                     return;
                 }
                 if let Some(code) = evdev_from_gtk(keycode)

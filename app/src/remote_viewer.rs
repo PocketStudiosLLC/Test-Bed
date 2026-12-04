@@ -1431,7 +1431,7 @@ impl Viewer {
                 if !v.root.is_mapped() || !v.selected.get() {
                     return glib::Propagation::Proceed;
                 }
-                if crate::mirror::desktop_key(keyval) {
+                if crate::remote_viewer::desktop_key(keyval) {
                     return glib::Propagation::Stop;
                 }
                 if state.contains(CHORD) && v.chord(keyval) {
@@ -1453,7 +1453,7 @@ impl Viewer {
             let weak = Rc::downgrade(self);
             keys.connect_key_released(move |_, keyval, keycode, _| {
                 let Some(v) = weak.upgrade() else { return };
-                if crate::mirror::desktop_key(keyval) {
+                if crate::remote_viewer::desktop_key(keyval) {
                     return;
                 }
                 if v.state.borrow_mut().swallowed.remove(&keycode) {
@@ -1589,6 +1589,13 @@ impl Viewer {
         }
         self.tab.viewer_closed(&self.host.fingerprint);
     }
+}
+
+/// Keys left to the desktop: Page Up is this PC's screenshot key, so it is
+/// never sent to a phone or a remote PC (a screenshot can then be taken
+/// while Test Bed has the keyboard).
+pub(crate) fn desktop_key(key: gdk::Key) -> bool {
+    matches!(key, gdk::Key::Page_Up)
 }
 
 /// Saves what `picture` shows now as a PNG in Pictures/Screenshots, named
