@@ -16,7 +16,7 @@ const PERF_HISTORY: usize = 90;
 /// An app action's result stays on the tile this long.
 const RESULT_SHOWN_S: u32 = 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CardAction {
     AddDevice,
     Reconnect,
@@ -25,7 +25,7 @@ pub enum CardAction {
     Forget,
     Focus,
     RetryStream,
-    /// The broadcast target checkbox changed.
+    /// The Mirror clicks checkbox changed.
     BroadcastTarget(bool),
     /// The "keep screen on" toggle changed.
     StayAwake(bool),
@@ -47,18 +47,28 @@ pub enum CardAction {
     /// Browse the phone and copy files and folders from it to this PC.
     Receive,
     CancelTransfers,
-    Rename,
+    /// A new name typed over the title; empty = the phone's model name.
+    Rename(String),
     UpdateHelper,
 }
 
 pub struct SlotCard {
     pub root: gtk::Box,
     title: gtk::Label,
+    /// The title, or the entry that renames the phone.
+    title_stack: gtk::Stack,
+    /// The phone is saved, so it can be renamed.
+    renameable: Rc<Cell<bool>>,
     badge: gtk::Label,
     frame_icon: gtk::Image,
     spinner: gtk::Spinner,
     status: gtk::Label,
+    /// "Android 11 · address · TLS · 30 fps · … · 720×1600" on one line.
     detail: gtk::Label,
+    detail_text: RefCell<String>,
+    video_text: RefCell<String>,
+    serial: RefCell<String>,
+    show_video: Cell<bool>,
     stats_row: gtk::Box,
     battery_icon: gtk::Image,
     battery: gtk::Label,
@@ -71,7 +81,6 @@ pub struct SlotCard {
     retry: gtk::Button,
     frame_stack: gtk::Stack,
     pub picture: gtk::Picture,
-    video_info: gtk::Label,
     target: gtk::CheckButton,
     target_warning: gtk::Image,
     send: gtk::MenuButton,
@@ -82,7 +91,6 @@ pub struct SlotCard {
     monitor: gtk::ToggleButton,
     monitor_touch: gtk::ToggleButton,
     monitor_portrait: gtk::ToggleButton,
-    rename: gtk::Button,
     warning: gtk::Label,
     helper_row: gtk::Box,
     helper_label: gtk::Label,
@@ -141,22 +149,78 @@ impl SlotCard {
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let number = gtk::Label::new(Some(&slot.to_string()));
         number.add_css_class("slot-number");
-        // Broadcast target (spec §4.10), shown while broadcast is on.
+        // Mirror clicks (spec §4.10): ticked phones repeat each other's input.
         let target = gtk::CheckButton::builder()
-            .tooltip_text("Send broadcast input to this phone")
+            .tooltip_text("Mirror clicks: repeat input between this phone and the other ticked phones")
+            .active(true)
             .visible(false)
             .build();
-        target.update_property(&[gtk::accessible::Property::Label(&format!("Broadcast to slot {slot}"))]);
+        target.update_property(&[gtk::accessible::Property::Label(&format!("Mirror clicks on slot {slot}"))]);
         let target_warning = gtk::Image::builder().icon_name("dialog-warning-symbolic").visible(false).build();
         target_warning.add_css_class("warning");
         let title = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
         title.add_css_class("heading");
+        // Double-click the name to rename the phone.
+        let title_entry = gtk::Entry::builder()
+            .hexpand(true)
+            .placeholder_text("Model name")
+            .tooltip_text("Enter renames, Escape cancels; empty shows the phone's model name")
+            .build();
+        let title_stack = gtk::Stack::builder().hexpand(true).hhomogeneous(false).build();
+        title_stack.add_named(&title, Some("label"));
+        title_stack.add_named(&title_entry, Some("entry"));
+        let renameable = Rc::new(Cell::new(false));
+        {
+            let (stack, entry, label, renameable) = (title_stack.clone(), title_entry.clone(), title.clone(), renameable.clone());
+            let dbl = gtk::GestureClick::new();
+            dbl.connect_pressed(move |g, n, _, _| {
+                if n == 2 && renameable.get() {
+                    // Not the header's double-click (focus view).
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    entry.set_text(&label.label());
+                    stack.set_visible_child_name("entry");
+                    entry.grab_focus();
+                }
+            });
+            title.add_controller(dbl);
+        }
+        {
+            // Enter or leaving the field renames; Escape cancels.
+            let (stack, label) = (title_stack.clone(), title.clone());
+            let on_action = on_action.clone();
+            let commit = Rc::new(move |entry: &gtk::Entry| {
+                if stack.visible_child_name().as_deref() != Some("entry") {
+                    return;
+                }
+                stack.set_visible_child_name("label");
+                let alias = entry.text().trim().to_owned();
+                if alias != label.label().as_str() {
+                    on_action(slot, CardAction::Rename(alias));
+                }
+            });
+            let c = commit.clone();
+            title_entry.connect_activate(move |e| c(e));
+            let focus = gtk::EventControllerFocus::new();
+            let (c, entry) = (commit, title_entry.clone());
+            focus.connect_leave(move |_| c(&entry));
+            title_entry.add_controller(focus);
+            let stack = title_stack.clone();
+            let keys = gtk::EventControllerKey::new();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key == gtk::gdk::Key::Escape {
+                    stack.set_visible_child_name("label");
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            title_entry.add_controller(keys);
+        }
         let badge = gtk::Label::new(None);
         badge.add_css_class("badge");
         header.append(&number);
         header.append(&target);
         header.append(&target_warning);
-        header.append(&title);
+        header.append(&title_stack);
         // Recording indicator and the crash/ANR badge (app testing).
         let rec = gtk::Label::builder().label("● REC").tooltip_text("Recording this phone's screen").visible(false).build();
         rec.add_css_class("rec-badge");
@@ -189,7 +253,7 @@ impl SlotCard {
             let (on_action, popover) = (on_action.clone(), send_popover.clone());
             b.connect_clicked(move |_| {
                 popover.popdown();
-                on_action(slot, action);
+                on_action(slot, action.clone());
             });
             b
         };
@@ -231,7 +295,7 @@ impl SlotCard {
             let (on_action, popover) = (on_action.clone(), clip_popover.clone());
             b.connect_clicked(move |_| {
                 popover.popdown();
-                on_action(slot, action);
+                on_action(slot, action.clone());
             });
             clip_menu.append(&b);
         }
@@ -281,15 +345,6 @@ impl SlotCard {
             CardAction::MonitorTouch,
         );
         let monitor_portrait = toggle("object-rotate-right-symbolic", "Portrait monitor", "Portrait monitor", CardAction::MonitorPortrait);
-        let rename = gtk::Button::from_icon_name("document-edit-symbolic");
-        rename.set_tooltip_text(Some("Rename this phone"));
-        rename.add_css_class("flat");
-        rename.set_visible(false);
-        {
-            let on_action = on_action.clone();
-            rename.connect_clicked(move |_| on_action(slot, CardAction::Rename));
-        }
-        header.append(&rename);
         header.append(&stay_awake);
         header.append(&monitor_portrait);
         header.append(&monitor_touch);
@@ -401,9 +456,6 @@ impl SlotCard {
         let wifi_icon = gtk::Image::from_icon_name("network-wireless-signal-none-symbolic");
         wifi_icon.set_margin_start(8);
         let wifi = gtk::Label::new(None);
-        let video_info = dim_label("");
-        video_info.add_css_class("caption");
-        video_info.add_css_class("numeric");
         let rtt = gtk::Label::builder().hexpand(true).xalign(1.0).build();
         rtt.add_css_class("numeric");
         for w in [
@@ -473,18 +525,23 @@ impl SlotCard {
         root.append(&warning);
         root.append(&helper_row);
         root.append(&detail);
-        root.append(&video_info);
         root.append(&stats_row);
         root.append(&buttons);
 
         let card = Self {
             root,
             title,
+            title_stack,
+            renameable,
             badge,
             frame_icon,
             spinner,
             status,
             detail,
+            detail_text: RefCell::default(),
+            video_text: RefCell::default(),
+            serial: RefCell::default(),
+            show_video: Cell::new(false),
             stats_row,
             battery_icon,
             battery,
@@ -497,7 +554,6 @@ impl SlotCard {
             retry,
             frame_stack,
             picture,
-            video_info,
             target,
             target_warning,
             send,
@@ -507,7 +563,6 @@ impl SlotCard {
             monitor,
             monitor_touch,
             monitor_portrait,
-            rename,
             warning,
             helper_row,
             helper_label,
@@ -596,7 +651,12 @@ impl SlotCard {
             self.primary.add_css_class("suggested-action");
         }
         self.forget.set_visible(v.device_id.is_some());
-        self.rename.set_visible(v.device_id.is_some() && v.phase != PhaseView::Empty);
+        let renameable = v.device_id.is_some() && v.phase != PhaseView::Empty;
+        self.renameable.set(renameable);
+        if !renameable {
+            self.title_stack.set_visible_child_name("label");
+        }
+        self.title.set_tooltip_text(renameable.then_some("Double-click to rename"));
         self.warning.set_label(v.warning.as_deref().unwrap_or_default());
         self.warning.set_visible(v.warning.is_some());
         self.helper_label.set_label(v.helper_update.as_deref().unwrap_or_default());
@@ -641,7 +701,7 @@ impl SlotCard {
         self.monitor.set_tooltip_text(Some(v.display_blocked.as_deref().unwrap_or(MONITOR_TIP)));
         self.monitor_touch.set_visible(monitor_on);
         self.monitor_portrait.set_visible(monitor_on);
-        self.video_info.set_visible(show_video);
+        self.show_video.set(show_video);
 
         let busy = starting || matches!(v.phase, PhaseView::Pairing | PhaseView::Connecting | PhaseView::Reconnecting);
         self.spinner.set_visible(busy);
@@ -662,8 +722,9 @@ impl SlotCard {
                 TransportKind::Direct => "no ADB".into(),
             });
         }
-        self.detail.set_label(&detail.join(" · "));
-        self.detail.set_tooltip_text(v.device_id.as_deref().map(|id| format!("Serial: {id}")).as_deref());
+        *self.detail_text.borrow_mut() = detail.join(" · ");
+        self.render_detail();
+        *self.serial.borrow_mut() = v.device_id.clone().unwrap_or_default();
 
         if v.phase != PhaseView::Online {
             self.stats_row.set_visible(false);
@@ -744,16 +805,18 @@ impl SlotCard {
         self.frame_icon.set_pixel_size(if compact { 32 } else { 56 });
     }
 
-    /// Broadcast checkbox, its ⚠ (with the reason as tooltip), and the red
-    /// border on targets (spec §4.10).
-    /// With Mirror clicks every mirroring phone is a target and there is
-    /// nothing to pick, so `pick` hides the checkbox.
-    pub fn set_broadcast(&self, enabled: bool, pick: bool, target: bool, warning: Option<&str>) {
-        self.target.set_visible(enabled && pick);
-        self.target.set_active(target);
-        self.target_warning.set_visible(enabled && target && warning.is_some());
+    /// The Mirror clicks checkbox (`shown` on online phones while Mirror
+    /// clicks is on), its ⚠
+    /// (with the reason as tooltip) while Mirror clicks is `on`, and the red
+    /// border on phones it reaches (spec §4.10).
+    pub fn set_broadcast(&self, shown: bool, on: bool, ticked: bool, receives: bool, warning: Option<&str>) {
+        self.target.set_visible(shown);
+        if self.target.is_active() != ticked {
+            self.target.set_active(ticked);
+        }
+        self.target_warning.set_visible(on && ticked && warning.is_some());
         self.target_warning.set_tooltip_text(warning);
-        if enabled && target {
+        if on && receives {
             self.root.add_css_class("broadcast-target");
         } else {
             self.root.remove_css_class("broadcast-target");
@@ -762,7 +825,26 @@ impl SlotCard {
 
     /// `fps · backend · lag` under the mirror, refreshed once a second.
     pub fn set_video_info(&self, text: &str) {
-        self.video_info.set_label(text);
+        *self.video_text.borrow_mut() = text.to_owned();
+        self.render_detail();
+    }
+
+    /// The phone's details and, while mirroring, the video's, on one line.
+    fn render_detail(&self) {
+        let detail = self.detail_text.borrow();
+        let video = self.video_text.borrow();
+        let text = if self.show_video.get() && !video.is_empty() {
+            if detail.is_empty() { video.clone() } else { format!("{detail} · {video}") }
+        } else {
+            detail.clone()
+        };
+        if self.detail.label() != text.as_str() {
+            self.detail.set_label(&text);
+            // In full, for when the card is too narrow for the line.
+            let serial = self.serial.borrow();
+            let tip = if serial.is_empty() { text.clone() } else { format!("{text}\nSerial: {serial}") };
+            self.detail.set_tooltip_text((!tip.is_empty()).then_some(tip.as_str()));
+        }
     }
 
     pub fn update_stats(&self, s: &DeviceStats) {

@@ -65,8 +65,8 @@ fn section(title: &str) -> gtk::Box {
 
 impl TestBar {
     /// `phones`: the Add Device and Reconnect buttons, shown first; `tabs`:
-    /// the Phones and PC tabs, centered; `input`: Mirror clicks and
-    /// Broadcast, beside the captures.
+    /// the Phones and PC tabs, centered; `input`: Mirror clicks,
+    /// beside the captures.
     pub fn new(app: &Rc<App>, phones: &[&gtk::Widget], tabs: &gtk::Widget, input: &[&gtk::Widget]) -> Rc<Self> {
         let weak = Rc::downgrade(app);
 

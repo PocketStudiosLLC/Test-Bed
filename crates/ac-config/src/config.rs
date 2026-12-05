@@ -457,7 +457,6 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         ("type_clipboard", "<Alt><Shift>v"),
         ("toggle_focus", "<Alt>f"),
         ("grid_view", "<Alt>g"),
-        ("broadcast_toggle", "<Alt><Shift>b"),
         ("mirror_clicks_toggle", "<Alt><Shift>m"),
         ("screenshot_all", "<Alt><Shift>s"),
         ("record_all", "<Alt><Shift>r"),

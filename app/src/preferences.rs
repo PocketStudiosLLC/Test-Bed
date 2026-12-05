@@ -194,7 +194,7 @@ fn input(ctx: &Ctx, cfg: &Config) -> adw::PreferencesPage {
     ctx.combo(&g, "Right click", "", ACTIONS, &cfg.input.right_click, |c, v| c.input.right_click = v.into());
     ctx.combo(&g, "Middle click", "", ACTIONS, &cfg.input.middle_click, |c, v| c.input.middle_click = v.into());
 
-    let g = ctx.group(&p, "Broadcast and Mirror clicks", "Input sent to several phones at once");
+    let g = ctx.group(&p, "Mirror clicks", "Input repeated on every ticked phone");
     ctx.switch(&g, "Include the Power button", "Off: Power only reaches the phone you press it on", cfg.input.broadcast_includes_power, |c, v| c.input.broadcast_includes_power = v);
     ctx.switch(&g, "Skip phones turned the other way", "Off: taps land in the same relative spot even on a phone in the other orientation", cfg.input.broadcast_skip_mismatched_orientation, |c, v| c.input.broadcast_skip_mismatched_orientation = v);
     p

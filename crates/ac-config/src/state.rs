@@ -52,8 +52,8 @@ impl Default for WindowState {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BroadcastState {
-    pub enabled: bool,
-    pub targets: Vec<SlotId>,
+    /// Phones whose Mirror clicks tick was cleared (every other phone is ticked).
+    pub excluded: Vec<SlotId>,
 }
 
 impl AppState {
@@ -66,9 +66,9 @@ impl AppState {
         if self.view != "focus" || self.focused_slot == 0 {
             self.view = "grid".into();
         }
-        self.broadcast.targets.retain(|&s| valid(s));
-        self.broadcast.targets.sort_unstable();
-        self.broadcast.targets.dedup();
+        self.broadcast.excluded.retain(|&s| valid(s));
+        self.broadcast.excluded.sort_unstable();
+        self.broadcast.excluded.dedup();
         self.window.width = self.window.width.clamp(360, 16384);
         self.window.height = self.window.height.clamp(360, 16384);
     }

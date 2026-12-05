@@ -112,7 +112,6 @@ pub struct App {
     /// The pointer is over the focused mirror (Escape then goes to the phone).
     pointer_in_mirror: Rc<Cell<bool>>,
     broadcast: Rc<Broadcast>,
-    broadcast_toggle: gtk::ToggleButton,
     mirror_toggle: gtk::ToggleButton,
     broadcast_badge: gtk::Label,
     /// Bytes per second over all streams, for the status bar.
@@ -237,14 +236,9 @@ pub fn build(
         .visible(false)
         .build();
     header.pack_start(&grid_button);
-    let broadcast_toggle = gtk::ToggleButton::builder()
-        .child(&adw::ButtonContent::builder().icon_name("network-transmit-symbolic").label("Broadcast").build())
-        .tooltip_text("Broadcast input to the selected phones (Alt+Shift+B)")
-        .build();
-    broadcast_toggle.update_property(&[gtk::accessible::Property::Label("Broadcast input")]);
     let mirror_toggle = gtk::ToggleButton::builder()
         .child(&adw::ButtonContent::builder().icon_name("edit-copy-symbolic").label("Mirror clicks").build())
-        .tooltip_text("Repeat taps, swipes and typing on every mirroring phone, e.g. to test an app on all of them at once (Alt+Shift+M)")
+        .tooltip_text("Repeat taps, swipes and typing on every ticked phone, e.g. to test an app on all of them at once; clear a phone's tick to leave it out (Alt+Shift+M)")
         .build();
     let broadcast_badge = gtk::Label::builder().label("BROADCAST ●").visible(false).build();
     broadcast_badge.add_css_class("broadcast-badge");
@@ -449,7 +443,6 @@ pub fn build(
             focus_widgets,
             pointer_in_mirror,
             broadcast,
-            broadcast_toggle: broadcast_toggle.clone(),
             mirror_toggle: mirror_toggle.clone(),
             broadcast_badge,
             total_kbps: Cell::new(0),
@@ -514,7 +507,7 @@ pub fn build(
         &app_rc,
         &[add_button.upcast_ref(), reconnect_button.upcast_ref()],
         tabs.upcast_ref(),
-        &[mirror_toggle.upcast_ref(), broadcast_toggle.upcast_ref()],
+        &[mirror_toggle.upcast_ref()],
     );
     toolbar.add_top_bar(&test_bar.root);
     {
@@ -525,7 +518,6 @@ pub fn build(
         for (b, at) in [
             (add_button.upcast_ref::<gtk::Widget>(), Width::Compact),
             (mirror_toggle.upcast_ref(), Width::Compact),
-            (broadcast_toggle.upcast_ref(), Width::Compact),
             (phones_tab.upcast_ref(), Width::Tiny),
             (pc_tab.upcast_ref(), Width::Tiny),
         ] {
@@ -586,14 +578,6 @@ pub fn build(
     }
     {
         let weak = Rc::downgrade(&app_rc);
-        broadcast_toggle.connect_toggled(move |b| {
-            if let Some(app) = weak.upgrade() {
-                app.set_broadcast(b.is_active());
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(&app_rc);
         mirror_toggle.connect_toggled(move |b| {
             if let Some(app) = weak.upgrade() {
                 app.set_mirror(b.is_active());
@@ -604,7 +588,7 @@ pub fn build(
         let weak = Rc::downgrade(&app_rc);
         *app_rc.broadcast.on_power_blocked.borrow_mut() = Some(Box::new(move || {
             if let Some(app) = weak.upgrade() {
-                app.toast("Power is not broadcast (input.broadcast_includes_power = false)");
+                app.toast("Power is not repeated on the other phones (input.broadcast_includes_power = false)");
             }
         }));
     }
@@ -622,9 +606,7 @@ pub fn build(
         });
         window.add_controller(keys);
     }
-    app_rc.broadcast.set_targets(&saved.broadcast.targets);
-    app_rc.broadcast.set_enabled(saved.broadcast.enabled);
-    broadcast_toggle.set_active(saved.broadcast.enabled);
+    app_rc.broadcast.set_excluded(&saved.broadcast.excluded);
     app_rc.refresh_layout();
     app_rc.refresh_broadcast();
 
@@ -829,10 +811,6 @@ impl App {
             return true;
         }
         match name {
-            "broadcast_toggle" => {
-                self.broadcast_toggle.set_active(!self.broadcast_toggle.is_active());
-                return true;
-            }
             "mirror_clicks_toggle" => {
                 self.mirror_toggle.set_active(!self.mirror_toggle.is_active());
                 return true;
@@ -1084,7 +1062,7 @@ impl App {
             CardAction::ChooseSendDir => self.open_phone_files(slot, phone_files::Mode::SendDir),
             CardAction::Receive => self.open_phone_files(slot, phone_files::Mode::Receive),
             CardAction::CancelTransfers => self.send(UiCommand::CancelTransfers { slot }),
-            CardAction::Rename => self.ask_rename(slot),
+            CardAction::Rename(alias) => self.send(UiCommand::Rename { slot, alias }),
             CardAction::UpdateHelper => self.send(UiCommand::UpdateHelper { slot }),
             CardAction::Forget => {
                 let name = self.slot_view(slot).map(|v| v.title).unwrap_or_default();
@@ -1107,27 +1085,6 @@ impl App {
                 alert.present(Some(&self.window));
             }
         }
-    }
-
-    /// Asks for a new name; an empty name goes back to the phone's model.
-    fn ask_rename(self: &Rc<Self>, slot: SlotId) {
-        let Some(v) = self.slot_view(slot) else { return };
-        let alert = adw::AlertDialog::new(Some("Rename phone"), Some("Leave empty to show the phone's model name."));
-        let entry = gtk::Entry::builder().text(&v.title).activates_default(true).build();
-        alert.set_extra_child(Some(&entry));
-        alert.add_response("cancel", "Cancel");
-        alert.add_response("rename", "Rename");
-        alert.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
-        alert.set_default_response(Some("rename"));
-        let weak = Rc::downgrade(self);
-        alert.connect_response(None, move |_, resp| {
-            if resp == "rename"
-                && let Some(app) = weak.upgrade()
-            {
-                app.send(UiCommand::Rename { slot, alias: entry.text().to_string() });
-            }
-        });
-        alert.present(Some(&self.window));
     }
 
     fn slot_view(&self, slot: SlotId) -> Option<SlotView> {
@@ -1516,11 +1473,9 @@ impl App {
     /// broadcasting from it, otherwise just that one.
     fn transfer_targets(&self, slot: SlotId) -> Vec<SlotId> {
         let online = |s: SlotId| self.slot_view(s).is_some_and(|v| v.phase == PhaseView::Online);
-        if self.broadcast.mirror() && online(slot) {
-            // Mirror clicks: an APK dropped on one phone goes to all of them.
-            (1..=self.cards.len() as SlotId).filter(|&s| online(s)).collect()
-        } else if self.broadcast.active_for(slot) {
-            self.broadcast.targets().into_iter().filter(|&s| online(s)).collect()
+        if self.broadcast.mirror() && self.broadcast.is_target(slot) && online(slot) {
+            // Mirror clicks: an APK dropped on a ticked phone goes to every ticked one.
+            (1..=self.cards.len() as SlotId).filter(|&s| self.broadcast.is_target(s) && online(s)).collect()
         } else if online(slot) {
             vec![slot]
         } else {
@@ -1924,43 +1879,19 @@ impl App {
         }
     }
 
-    fn set_broadcast(&self, on: bool) {
-        if self.broadcast.enabled() == on {
-            return;
-        }
-        if on && self.broadcast.mirror() {
-            self.mirror_toggle.set_active(false);
-        }
-        if on && self.broadcast.targets().is_empty() {
-            // Nothing chosen yet: start with every phone that is mirroring.
-            let all: Vec<SlotId> = (1..=self.cards.len() as SlotId).filter(|&s| self.streaming(s)).collect();
-            self.broadcast.set_targets(&all);
-        }
-        self.broadcast.set_enabled(on);
-        self.refresh_broadcast();
-        self.save_state();
-        if on {
-            let n = self.broadcast.targets().len();
-            self.toast(&format!("Broadcast on: input goes to {n} selected phone{}", if n == 1 { "" } else { "s" }));
-        }
-    }
-
-    /// Mirror clicks on/off; it and broadcast exclude each other.
+    /// Mirror clicks on/off.
     fn set_mirror(&self, on: bool) {
         if self.broadcast.mirror() == on {
             return;
-        }
-        if on && self.broadcast.enabled() {
-            self.broadcast_toggle.set_active(false);
         }
         self.broadcast.set_mirror(on);
         self.refresh_broadcast();
         if on {
             let n = self.broadcast.fan_out().len();
             self.toast(&match n {
-                0 => "Mirror clicks on: it starts once phones are mirroring".to_owned(),
-                1 => "Mirror clicks on: connect more phones to repeat input on them".to_owned(),
-                n => format!("Mirror clicks on: input on any phone repeats on all {n}"),
+                0 => "Mirror clicks on: it starts once ticked phones are mirroring".to_owned(),
+                1 => "Mirror clicks on: tick more mirroring phones to repeat input on them".to_owned(),
+                n => format!("Mirror clicks on: input on a ticked phone repeats on all {n}"),
             });
         } else {
             self.toast("Mirror clicks off");
@@ -1969,30 +1900,28 @@ impl App {
 
     /// Checkboxes, ⚠ badges, red borders and the header badge (spec §4.10).
     fn refresh_broadcast(&self) {
-        let mirror = self.broadcast.mirror();
-        let on = self.broadcast.enabled() || mirror;
-        self.broadcast_badge.set_label(if mirror { "MIRROR CLICKS ●" } else { "BROADCAST ●" });
+        let on = self.broadcast.mirror();
+        self.broadcast_badge.set_label("MIRROR CLICKS ●");
         self.broadcast_badge.set_visible(on);
-        if self.broadcast_toggle.is_active() != self.broadcast.enabled() {
-            self.broadcast_toggle.set_active(self.broadcast.enabled());
-        }
-        if self.mirror_toggle.is_active() != mirror {
-            self.mirror_toggle.set_active(mirror);
+        if self.mirror_toggle.is_active() != on {
+            self.mirror_toggle.set_active(on);
         }
         // Orientation warnings are relative to the phone being driven.
         let reference = self
             .focused
             .get()
             .or(self.active.get())
-            .filter(|&s| self.broadcast.receives(s))
-            .or_else(|| self.broadcast.fan_out().into_iter().find(|&s| self.streaming(s)));
+            .filter(|&s| self.broadcast.active_for(s))
+            .or_else(|| self.broadcast.fan_out().into_iter().next());
         let ref_frame = reference.and_then(|s| self.io[s as usize - 1].mailbox.size());
         for (i, card) in self.cards.iter().enumerate() {
             let slot = i as SlotId + 1;
-            let target = if mirror { self.broadcast.receives(slot) } else { self.broadcast.is_target(slot) };
+            let online = self.slot_view(slot).is_some_and(|v| v.phase == PhaseView::Online);
+            let ticked = self.broadcast.is_target(slot);
+            let receives = self.broadcast.active_for(slot);
             let frame = self.io[i].mailbox.size();
             let warning = if !self.streaming(slot) {
-                Some("Not mirroring: broadcast skips this phone".to_owned())
+                Some("Not mirroring: Mirror clicks skips this phone".to_owned())
             } else if let (Some(r), Some(f), Some(rs)) = (ref_frame, frame, reference)
                 && rs != slot
                 && orientation_differs(r, f)
@@ -2005,9 +1934,9 @@ impl App {
             } else {
                 None
             };
-            card.set_broadcast(on, !mirror, target, warning.as_deref());
+            card.set_broadcast(online && on, on, ticked, receives, warning.as_deref());
             let w = &self.focus_widgets[i];
-            if on && target {
+            if receives {
                 w.add_css_class("broadcast-target");
             } else {
                 w.remove_css_class("broadcast-target");
@@ -2026,7 +1955,7 @@ impl App {
         if let Some(f) = self.focused.get() {
             st.focused_slot = f;
         }
-        st.broadcast = BroadcastState { enabled: self.broadcast.enabled(), targets: self.broadcast.targets() };
+        st.broadcast = BroadcastState { excluded: self.broadcast.excluded() };
         if let Err(e) = ac_config::save_state(path, &st) {
             tracing::warn!("saving window state: {e}");
         }

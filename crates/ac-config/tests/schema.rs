@@ -244,11 +244,11 @@ last_pair_tab = "qr"
     let mut st = load_state(&path).unwrap();
     assert_eq!((st.window.width, st.window.height), (1680, 960));
     assert_eq!((st.view.as_str(), st.focused_slot), ("focus", 2));
-    assert_eq!(st.broadcast.targets, vec![1, 2, 3]);
+    assert!(st.broadcast.excluded.is_empty(), "a pre-2.9 broadcast table still loads: every phone ticked");
 
-    st.broadcast.targets = vec![5, 1, 1, 9];
+    st.broadcast.excluded = vec![5, 1, 1, 9];
     st.normalize(4);
-    assert_eq!(st.broadcast.targets, vec![1]);
+    assert_eq!(st.broadcast.excluded, vec![1]);
     st.focused_slot = 5;
     st.normalize(4);
     assert_eq!((st.view.as_str(), st.focused_slot), ("grid", 0), "focused slot beyond max_slots");

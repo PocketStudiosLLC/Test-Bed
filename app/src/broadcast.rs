@@ -1,10 +1,9 @@
-//! Broadcast input (spec §4.10): input on a selected tile goes to every
-//! selected phone that is mirroring, with pointer positions mapped to each
-//! phone's own frame (spec §4.5 normalization).
-//!
-//! Mirror clicks is the same fan-out with no picking: input on any phone
-//! that is mirroring repeats on every other phone that is mirroring, e.g. to
-//! play the same game build on several phones at once.
+//! Mirror clicks (spec §4.10): input on a ticked phone that is mirroring
+//! repeats on every other ticked phone that is mirroring, with pointer
+//! positions mapped to each phone's own frame (spec §4.5 normalization),
+//! e.g. to play the same game build on several phones at once. Every phone
+//! is ticked until its checkbox is cleared; input on an unticked phone stays
+//! on that phone.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,11 +17,10 @@ use ac_input::keymap::android;
 use ac_scrcpy::{ControlMsg, KeyAction, Position};
 
 pub struct Broadcast {
-    enabled: Cell<bool>,
-    /// Mirror clicks: every streaming phone is a target.
+    /// Mirror clicks is on.
     mirror: Cell<bool>,
-    /// Bit `slot - 1` set for each target.
-    targets: Cell<u8>,
+    /// Bit `slot - 1` set for each phone whose tick was cleared.
+    excluded: Cell<u8>,
     ios: Vec<Arc<SlotIo>>,
     include_power: Cell<bool>,
     skip_mismatched: Cell<bool>,
@@ -33,9 +31,8 @@ pub struct Broadcast {
 impl Broadcast {
     pub fn new(ios: Vec<Arc<SlotIo>>, cfg: &Input) -> Rc<Self> {
         Rc::new(Self {
-            enabled: Cell::new(false),
             mirror: Cell::new(false),
-            targets: Cell::new(0),
+            excluded: Cell::new(0),
             ios,
             include_power: Cell::new(cfg.broadcast_includes_power),
             skip_mismatched: Cell::new(cfg.broadcast_skip_mismatched_orientation),
@@ -53,14 +50,6 @@ impl Broadcast {
         self.skip_mismatched.set(cfg.broadcast_skip_mismatched_orientation);
     }
 
-    pub fn enabled(&self) -> bool {
-        self.enabled.get()
-    }
-
-    pub fn set_enabled(&self, on: bool) {
-        self.enabled.set(on);
-    }
-
     pub fn mirror(&self) -> bool {
         self.mirror.get()
     }
@@ -73,22 +62,23 @@ impl Broadcast {
         self.io(slot).is_some_and(|io| io.is_streaming())
     }
 
-    /// Phones input on a fanned-out tile goes to.
+    /// Phones input on a fanned-out tile goes to: the ticked ones mirroring.
     pub fn fan_out(&self) -> Vec<SlotId> {
-        if self.mirror.get() {
-            (1..=self.ios.len() as SlotId).filter(|&s| self.streaming(s)).collect()
-        } else {
-            self.targets()
+        if !self.mirror.get() {
+            return Vec::new();
         }
+        (1..=self.ios.len() as SlotId).filter(|&s| self.is_target(s) && self.streaming(s)).collect()
     }
 
-    /// Whether `slot` gets fanned-out input (a red border on its tile).
-    pub fn receives(&self, slot: SlotId) -> bool {
-        if self.mirror.get() { self.streaming(slot) } else { self.enabled.get() && self.is_target(slot) }
+    /// Whether `slot` gets fanned-out input (a red border on its tile), and
+    /// whether input on it is fanned out.
+    pub fn active_for(&self, slot: SlotId) -> bool {
+        self.mirror.get() && self.is_target(slot) && self.streaming(slot)
     }
 
+    /// Whether `slot` is ticked (every phone is, until its tick is cleared).
     pub fn is_target(&self, slot: SlotId) -> bool {
-        (1..=8).contains(&slot) && self.targets.get() & (1 << (slot - 1)) != 0
+        (1..=self.ios.len() as SlotId).contains(&slot) && self.excluded.get() & (1 << (slot - 1)) == 0
     }
 
     pub fn set_target(&self, slot: SlotId, on: bool) {
@@ -96,24 +86,20 @@ impl Broadcast {
             return;
         }
         let bit = 1u8 << (slot - 1);
-        let t = self.targets.get();
-        self.targets.set(if on { t | bit } else { t & !bit });
+        let e = self.excluded.get();
+        self.excluded.set(if on { e & !bit } else { e | bit });
     }
 
-    pub fn targets(&self) -> Vec<SlotId> {
-        (1..=self.ios.len() as SlotId).filter(|&s| self.is_target(s)).collect()
+    /// Phones whose tick was cleared.
+    pub fn excluded(&self) -> Vec<SlotId> {
+        (1..=self.ios.len() as SlotId).filter(|&s| !self.is_target(s)).collect()
     }
 
-    pub fn set_targets(&self, slots: &[SlotId]) {
-        self.targets.set(0);
+    pub fn set_excluded(&self, slots: &[SlotId]) {
+        self.excluded.set(0);
         for &s in slots {
-            self.set_target(s, true);
+            self.set_target(s, false);
         }
-    }
-
-    /// Whether input on `slot` is fanned out.
-    pub fn active_for(&self, slot: SlotId) -> bool {
-        if self.mirror.get() { self.streaming(slot) } else { self.enabled.get() && self.is_target(slot) }
     }
 
     fn io(&self, slot: SlotId) -> Option<&Arc<SlotIo>> {
@@ -229,42 +215,48 @@ mod tests {
     fn target_bookkeeping() {
         let ios: Vec<_> = (0..4).map(|_| Arc::new(SlotIo::default())).collect();
         let b = Broadcast::new(ios, &Input::default());
-        b.set_targets(&[1, 3, 9]);
-        assert_eq!(b.targets(), vec![1, 3], "slot 9 does not exist");
-        assert!(!b.active_for(1), "off until enabled");
-        b.set_enabled(true);
-        assert!(b.active_for(1) && !b.active_for(2));
-        b.set_target(3, false);
+        assert!((1..=4).all(|s| b.is_target(s)), "every phone starts ticked");
+        b.set_excluded(&[2, 9]);
+        assert_eq!(b.excluded(), vec![2], "slot 9 does not exist");
         b.set_target(2, true);
-        assert_eq!(b.targets(), vec![1, 2]);
+        b.set_target(4, false);
+        assert_eq!(b.excluded(), vec![4]);
     }
 
     #[test]
-    fn mirror_targets_every_streaming_phone() {
+    fn mirror_targets_ticked_streaming_phones() {
         let ios: Vec<_> = (0..3).map(|_| Arc::new(SlotIo::default())).collect();
         let b = Broadcast::new(ios.clone(), &Input::default());
-        b.set_targets(&[1]);
         b.set_mirror(true);
         assert!(b.fan_out().is_empty() && !b.active_for(1), "nothing mirroring yet");
         let mut one = ios[0].attach_control_for_test();
+        let mut two = ios[1].attach_control_for_test();
         let mut three = ios[2].attach_control_for_test();
-        assert_eq!(b.fan_out(), vec![1, 3], "ticks do not matter");
-        assert!(b.active_for(3) && !b.active_for(2) && b.receives(1));
+        assert_eq!(b.fan_out(), vec![1, 2, 3]);
+        b.set_target(2, false);
+        assert_eq!(b.fan_out(), vec![1, 3]);
+        assert!(b.active_for(3) && !b.active_for(2));
         // A tap on phone 3's 1000×2000 frame lands at the same relative spot on phone 1.
         ios[0].mailbox.set_size(500, 1000);
         b.send(3, touch(250, 500, 1000, 2000));
         assert_eq!(three.try_recv().unwrap(), touch(250, 500, 1000, 2000));
         assert_eq!(one.try_recv().unwrap(), touch(125, 250, 500, 1000));
+        assert!(two.try_recv().is_err(), "unticked phone left alone");
+        // Input on the unticked phone stays on it.
+        b.send(2, touch(1, 1, 10, 10));
+        assert_eq!(two.try_recv().unwrap(), touch(1, 1, 10, 10));
+        assert!(one.try_recv().is_err());
         b.set_mirror(false);
-        assert!(!b.active_for(3), "broadcast is still off");
+        assert!(!b.active_for(3), "mirror clicks off");
     }
 
     #[test]
     fn broadcast_power_is_withheld() {
         let ios: Vec<_> = (0..2).map(|_| Arc::new(SlotIo::default())).collect();
-        let b = Broadcast::new(ios, &Input::default());
-        b.set_targets(&[1, 2]);
-        b.set_enabled(true);
+        let b = Broadcast::new(ios.clone(), &Input::default());
+        b.set_mirror(true);
+        let _one = ios[0].attach_control_for_test();
+        let _two = ios[1].attach_control_for_test();
         let hits = Rc::new(Cell::new(0));
         let h = hits.clone();
         *b.on_power_blocked.borrow_mut() = Some(Box::new(move || h.set(h.get() + 1)));

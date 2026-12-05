@@ -134,15 +134,15 @@ New in Milestone 3:
 - **Focus view thumbnails** (§6.2): the other phones stay live in a rail on the
   left; click one or press Alt+1…5 to switch. Escape (pointer off the phone)
   or Alt+G returns to the grid. Only the switched phone's stream restarts.
-- **Broadcast input** (§4.10): the toolbar toggle or Alt+Shift+B sends input to
-  every ticked phone. Taps are mapped to each phone's own resolution. Power is
-  excluded unless `input.broadcast_includes_power = true`.
+- **Input to several phones** (§4.10): see Mirror clicks below. Taps are
+  mapped to each phone's own resolution. Power is excluded unless
+  `input.broadcast_includes_power = true`.
 - **Per-device profile overrides** (`[device.profile_overrides.grid|focus]` in
   `devices.toml`) and grid `max_size = "auto"` restarts with 25 % hysteresis.
 - **Status strip**: fps · codec · Mbit/s · size · decoder per tile; total
   bandwidth and decoder in the status bar. `video.graphics_offload = "never"`
   turns off Wayland graphics offload.
-- **`state.toml`** (§7.6): window size, focus view and broadcast targets.
+- **`state.toml`** (§7.6): window size, focus view and the phones left out of Mirror clicks.
 
 Started in Milestone 4:
 
@@ -154,8 +154,8 @@ Started in Milestone 4:
   name already on the phone gets ` (1)` (`transfer.on_conflict`). Photos,
   videos and music are added to the gallery. A progress strip under the tile
   shows rate, ETA and a cancel button. While a phone is mirroring, its
-  transfers are capped at 40 Mbit/s so video keeps up. In broadcast mode a
-  drop goes to every ticked phone. *Folder on the Phone…* in the same menu
+  transfers are capped at 40 Mbit/s so video keeps up. With Mirror clicks on, a
+  drop on a ticked phone goes to every ticked phone. *Folder on the Phone…* in the same menu
   picks a different folder on that phone for this session.
 - **Receiving files**: the send button's *Receive from Phone…* browses the
   phone's storage; tick files and folders (folders come with everything in
@@ -187,12 +187,15 @@ Started in Milestone 4:
 - **Preferences** (menu › Preferences, or Ctrl+,): video quality, audio,
   keyboard and mouse, file transfer folder/conflicts/speed limits, look.
   Changes are saved to `config.toml` at once.
-- **Mirror clicks** (header button, or Alt+Shift+M): taps, swipes, keys and
-  typing on any phone repeat on every phone that is mirroring, at the same
-  relative spot on each screen. Useful for testing an app or game on several
-  phones at once; an APK dropped on one phone while it is on installs on all
-  of them. Unlike Broadcast, there are no phones to tick: it follows
-  whichever phones are connected.
+- **Mirror clicks** (toolbar button, or Alt+Shift+M): taps, swipes, keys and
+  typing on a ticked phone repeat on every other ticked phone that is
+  mirroring, at the same relative spot on each screen. While it is on, every
+  phone has a checkbox beside its name, ticked to start with; clear it to
+  leave that phone out (input on it then stays on it). Useful for testing an app or game on
+  several phones at once; an APK dropped on a ticked phone while it is on
+  installs on all of them. (2.9 folded the old Broadcast button into this.)
+- **Renaming a phone**: double-click its name at the top left of its tile,
+  type, and press Enter (Escape cancels; an empty name shows the model).
 
 New in Milestone 5 — app testing on every phone (spec §9, M5), from the
 toolbar under the header. The toolbar also holds **Add Device** and
