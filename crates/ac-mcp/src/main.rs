@@ -21,16 +21,22 @@ use serde_json::{Value, json};
 
 const PROTOCOL: &str = "2025-06-18";
 /// Screenshots are scaled to fit this (longest side, pixels) by default.
-const SHOT_MAX: u32 = 1024;
+/// Image tokens grow with the pixel count, so this is the biggest token
+/// lever: 640 is about 240 tokens for a phone screen, 1024 about 600.
+const SHOT_MAX: u32 = 640;
 
 const INSTRUCTIONS: &str = "\
-Test Bed drives the real Android phones connected to it on this PC.\n\
-- Start with `phones` to see which phones are connected and how (ADB or helper).\n\
-- Every tool takes `phone`: a name, slot number, or \"all\" (where it makes sense). Leave it out when only one phone is connected.\n\
-- To see the screen: `ui_tree` (fast, text, with tap centres) for normal apps; `screenshot` for games and anything drawn as pixels.\n\
-- Prefer `tap` with text/id/desc over coordinates; coordinates are always the phone's screen pixels (a screenshot says how to scale).\n\
-- After an action, use `wait_for` instead of sleeping, then check `crashes` (and `game_logs` for games).\n\
-- Games built with the debug add-on (ACaddon.md) answer `game_info`, `game_state` and `game_command` (load a level, give coins...).\n\
+Test Bed drives the real Android phones connected to this PC.\n\
+- `phones` lists them. Every tool takes `phone` (name, slot, or \"all\"); leave it out when one phone is connected.\n\
+- Normal apps: read the screen with `ui_tree` (text with tap centres) and tap by text/id/desc. Games draw pixels: use `screenshot`, \
+or `game_state` when the game has the debug add-on (ACaddon.md), which is far cheaper than an image.\n\
+- Coordinates are always phone pixels; a screenshot says how to scale.\n\
+- Images cost the most tokens. Put `screenshot_after_ms` on tap/swipe/press_key/type_text instead of calling `screenshot` separately; \
+chain several moves with `play` (one call, one screenshot at the end); use `region` to look closer at a detail rather than a bigger image. \
+A screen that has not changed since your last screenshot comes back as one line of text.\n\
+- Play-testing: keep brief notes of each finding (what, where, how to reproduce) as you go, check `crashes` (and `game_logs`) now and then, \
+and end with the feedback report. Don't narrate every screenshot.\n\
+- In apps, after an action use `wait_for` instead of sleeping.\n\
 - Clearing app data or uninstalling may wait for the user to allow it in the app window.";
 
 fn main() {
@@ -93,16 +99,96 @@ fn handle(app: &App, msg: &Value) -> Option<Value> {
 
 fn call_tool(app: &App, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
-    let args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let mut args = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    // Ours, not the app's: a screenshot once the action is done.
+    let after = args.as_object_mut().and_then(|o| o.remove("screenshot_after_ms")).and_then(|v| v.as_u64());
+    if name == "play" {
+        return play(app, &args, after);
+    }
     let Some(tool) = tools().into_iter().find(|t| t.name == name) else {
         return error_content(format!("unknown tool {name}"));
     };
     let (method, req) = (tool.request)(&args);
     let limit = timeout_for(method, &args);
     match app.call(method, req, limit) {
-        Ok(v) => format_result(name, &args, &v),
+        Ok(v) => {
+            let mut r = format_result(app, name, &args, &v);
+            if let Some(ms) = after {
+                append_screenshot(app, &args, ms, &mut r);
+            }
+            r
+        }
         Err(e) => error_content(e),
     }
+}
+
+/// Waits `ms`, then adds a screenshot of the phone in `args` to `r`.
+fn append_screenshot(app: &App, args: &Value, ms: u64, r: &mut Value) {
+    std::thread::sleep(Duration::from_millis(ms.min(10_000)));
+    let mut shot = json!({});
+    if let Some(p) = args.get("phone") {
+        shot["phone"] = p.clone();
+    }
+    let extra = match app.call("screenshot", shot.clone(), timeout_for("screenshot", &shot)) {
+        Ok(v) => format_result(app, "screenshot", &shot, &v),
+        Err(e) => text_content(format!("screenshot: {e}")),
+    };
+    if let (Some(c), Some(e)) = (r["content"].as_array_mut(), extra["content"].as_array()) {
+        c.extend(e.iter().cloned());
+    }
+}
+
+/// `play`: several moves in one call (and one screenshot at the end), so a
+/// game turn costs one round trip instead of one per move.
+fn play(app: &App, args: &Value, after: Option<u64>) -> Value {
+    let Some(steps) = args.get("steps").and_then(Value::as_array).filter(|s| !s.is_empty()) else {
+        return error_content("steps: give a list of moves");
+    };
+    let phone = args.get("phone").cloned();
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64);
+    for (i, step) in steps.iter().enumerate() {
+        let req = |mut p: Value| {
+            if let Some(ph) = &phone {
+                p["phone"] = ph.clone();
+            }
+            p
+        };
+        let call = if let Some(ms) = step.get("wait").and_then(Value::as_u64) {
+            std::thread::sleep(Duration::from_millis(ms.min(30_000)));
+            continue;
+        } else if let Some(t) = step.get("tap") {
+            match (t.as_str(), t.as_array()) {
+                (Some(text), _) => Some(("tap", req(json!({ "text": text })))),
+                (_, Some(a)) if a.len() == 2 => Some(("tap", req(json!({ "x": num(a.first()), "y": num(a.get(1)) })))),
+                _ => None,
+            }
+        } else if let Some(a) = step.get("hold").and_then(Value::as_array).filter(|a| a.len() == 3) {
+            Some(("tap", req(json!({ "x": num(a.first()), "y": num(a.get(1)), "duration_ms": a[2].as_u64() }))))
+        } else if let Some(a) = step.get("swipe").and_then(Value::as_array).filter(|a| a.len() == 4 || a.len() == 5) {
+            let mut p = json!({ "x1": num(a.first()), "y1": num(a.get(1)), "x2": num(a.get(2)), "y2": num(a.get(3)) });
+            if let Some(ms) = a.get(4).and_then(Value::as_u64) {
+                p["duration_ms"] = ms.into();
+            }
+            Some(("swipe", req(p)))
+        } else if let Some(k) = step.get("key") {
+            Some(("key", req(json!({ "key": k }))))
+        } else if let Some(t) = step.get("text").and_then(Value::as_str) {
+            Some(("type", req(json!({ "text": t }))))
+        } else {
+            None
+        };
+        let Some((method, p)) = call else {
+            return error_content(format!("step {i}: unknown move {step}"));
+        };
+        if let Err(e) = app.call(method, p.clone(), timeout_for(method, &p)) {
+            return error_content(format!("step {i} {step}: {e} (steps before it were done)"));
+        }
+    }
+    let mut r = text_content(format!("did {} steps", steps.len()));
+    if let Some(ms) = after {
+        append_screenshot(app, args, ms, &mut r);
+    }
+    r
 }
 
 fn timeout_for(method: &str, args: &Value) -> Duration {
@@ -126,10 +212,15 @@ fn error_content(text: impl Into<String>) -> Value {
 }
 
 /// Tool answers as text (and images for screenshots).
-fn format_result(tool: &str, args: &Value, v: &Value) -> Value {
+fn format_result(app: &App, tool: &str, args: &Value, v: &Value) -> Value {
     match tool {
         "screenshot" => {
             let max = args.get("max_size").and_then(Value::as_u64).map_or(SHOT_MAX, |m| m.clamp(160, 4096) as u32);
+            let region = args.get("region").and_then(Value::as_array).and_then(|a| {
+                let n: Vec<u32> = a.iter().filter_map(|x| x.as_f64()).map(|x| x.max(0.0) as u32).collect();
+                (n.len() == 4 && n[2] > 0 && n[3] > 0).then(|| [n[0], n[1], n[2], n[3]])
+            });
+            let force = args.get("force").and_then(Value::as_bool) == Some(true) || args.get("save").and_then(Value::as_bool) == Some(true);
             let shots: Vec<&Value> = match v {
                 Value::Array(a) => a.iter().collect(),
                 one => vec![one],
@@ -141,7 +232,7 @@ fn format_result(tool: &str, args: &Value, v: &Value) -> Value {
                     content.push(json!({ "type": "text", "text": format!("error: {e}") }));
                     continue;
                 }
-                match screenshot_content(s, max) {
+                match screenshot_content(app, s, max, region, force) {
                     Ok(mut c) => content.append(&mut c),
                     Err(e) => content.push(json!({ "type": "text", "text": e })),
                 }
@@ -157,7 +248,7 @@ fn format_result(tool: &str, args: &Value, v: &Value) -> Value {
                 );
                 text_content(head + o.get("text").and_then(Value::as_str).unwrap_or_default())
             }
-            other => text_content(pretty(other)),
+            other => text_content(compact(other)),
         },
         "logcat" | "game_logs" => match v {
             Value::String(s) if s.is_empty() => text_content("(no matching lines)"),
@@ -171,42 +262,71 @@ fn format_result(tool: &str, args: &Value, v: &Value) -> Value {
                 }
                 text_content(out)
             }
-            other => text_content(pretty(other)),
+            other => text_content(compact(other)),
         },
         _ => match v {
             Value::String(s) => text_content(s.clone()),
-            other => text_content(pretty(other)),
+            other => text_content(compact(other)),
         },
     }
 }
 
-fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+/// One-line JSON without nulls: indentation and empty fields are tokens
+/// the model pays for on every later turn.
+fn compact(v: &Value) -> String {
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Object(o) => Value::Object(o.iter().filter(|(_, x)| !x.is_null()).map(|(k, x)| (k.clone(), strip(x))).collect()),
+            Value::Array(a) => Value::Array(a.iter().map(strip).collect()),
+            other => other.clone(),
+        }
+    }
+    strip(v).to_string()
 }
 
-/// The screenshot, scaled to fit `max` and sent as JPEG, plus how its
-/// pixels map to the phone's.
-fn screenshot_content(s: &Value, max: u32) -> Result<Vec<Value>, String> {
+/// The screenshot (or the `region` of it, in phone pixels), scaled to fit
+/// `max` and sent as JPEG, plus how its pixels map to the phone's. A screen
+/// that looks the same as the last one sent is answered with a line of text
+/// instead, unless `force`.
+fn screenshot_content(app: &App, s: &Value, max: u32, region: Option<[u32; 4]>, force: bool) -> Result<Vec<Value>, String> {
     let path = s.get("path").and_then(Value::as_str).ok_or("no screenshot path")?;
     let img = image::open(path).map_err(|e| format!("reading {path}: {e}"))?;
     let (w, h) = (img.width(), img.height());
     let screen = s.get("screen").and_then(Value::as_array);
     let sw = screen.and_then(|a| a.first()?.as_u64()).map_or(w, |x| x as u32);
     let sh = screen.and_then(|a| a.get(1)?.as_u64()).map_or(h, |x| x as u32);
-    let img = if w.max(h) > max { img.resize(max, max, image::imageops::FilterType::Triangle) } else { img };
+    let phone = s.get("phone").and_then(Value::as_str).unwrap_or("phone");
+    // The capture may be smaller than the screen (taken from the mirror).
+    let k = w as f64 / sw as f64;
+    let (ox, oy, img) = match region {
+        Some([x, y, rw, rh]) => {
+            let (cx, cy) = (((x as f64 * k) as u32).min(w - 1), ((y as f64 * k) as u32).min(h - 1));
+            let (cw, ch) = (((rw as f64 * k) as u32).clamp(1, w - cx), ((rh as f64 * k) as u32).clamp(1, h - cy));
+            (x.min(sw), y.min(sh), img.crop_imm(cx, cy, cw, ch))
+        }
+        None => (0, 0, img),
+    };
+    let key = format!("{phone}{region:?}");
+    let thumb = img.resize_exact(90, 160, image::imageops::FilterType::Triangle).to_luma8().into_raw();
+    let same = app.last_shots.lock().unwrap().insert(key, thumb.clone()).is_some_and(|old| looks_same(&old, &thumb));
+    if same && !force {
+        return Ok(vec![json!({ "type": "text", "text": format!("{phone}: screen unchanged since your last screenshot (force=true to get it anyway).") })]);
+    }
+    let (iw, ih) = (img.width(), img.height());
+    let img = if iw.max(ih) > max { img.resize(max, max, image::imageops::FilterType::Triangle) } else { img };
     let mut jpeg = Vec::new();
     let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80);
     img.to_rgb8().write_with_encoder(enc).map_err(|e| e.to_string())?;
-    let scale = sw as f64 / img.width() as f64;
-    let phone = s.get("phone").and_then(Value::as_str).unwrap_or("phone");
-    let mut note = format!(
-        "{phone}: image {}x{}, phone screen {sw}x{sh}. Tap coordinates are phone pixels = image pixels × {scale:.3}.",
-        img.width(),
-        img.height()
-    );
-    if s.get("width").and_then(Value::as_u64).is_some_and(|x| x as u32 != sw) {
-        note.push_str(" (Taken from the mirror: the phone has no ADB.)");
-    }
+    let scale = iw as f64 / k / img.width() as f64;
+    let mut note = if region.is_some() {
+        format!(
+            "{phone}: image {}x{} of the region at {ox},{oy}. Phone pixels = ({ox},{oy}) + image pixels × {scale:.3}.",
+            img.width(),
+            img.height()
+        )
+    } else {
+        format!("{phone}: image {}x{}, screen {sw}x{sh}. Phone pixels = image pixels × {scale:.3}.", img.width(), img.height())
+    };
     if let Some(p) = s.get("path").and_then(Value::as_str).filter(|p| !p.contains("/shots/")) {
         note.push_str(&format!(" Saved at {p}"));
     }
@@ -214,6 +334,12 @@ fn screenshot_content(s: &Value, max: u32) -> Result<Vec<Value>, String> {
         json!({ "type": "image", "data": base64::engine::general_purpose::STANDARD.encode(&jpeg), "mimeType": "image/jpeg" }),
         json!({ "type": "text", "text": note }),
     ])
+}
+
+/// Two 90×160 grey thumbnails show the same screen: at most a few pixels
+/// differ noticeably (mirror captures carry a little video noise).
+fn looks_same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 10).count() <= 3
 }
 
 // ---- the app's control socket -----------------------------------------------------------
@@ -224,6 +350,8 @@ type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>;
 struct App {
     conn: Mutex<Option<Conn>>,
     next: AtomicU64,
+    /// Per phone (and region): a thumbnail of the last screenshot sent.
+    last_shots: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 struct Conn {
@@ -325,11 +453,7 @@ impl Tool {
 }
 
 fn phone_prop(all: bool) -> Value {
-    let d = if all {
-        "Phone name, slot number, or \"all\". Optional when one phone is connected."
-    } else {
-        "Phone name or slot number. Optional when one phone is connected."
-    };
+    let d = if all { "Name, slot or \"all\"" } else { "Name or slot" };
     json!({ "type": ["string", "integer"], "description": d })
 }
 
@@ -340,12 +464,19 @@ fn schema(all: bool, props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": p, "required": required })
 }
 
+/// Adds `screenshot_after_ms` to an action's properties.
+fn with_shot(props: Value) -> Value {
+    let mut p = props;
+    p["screenshot_after_ms"] = json!({ "type": "integer", "description": "Then wait this long and return a screenshot (saves a call)" });
+    p
+}
+
 fn element_props(extra: Value) -> Value {
     let mut p = json!({
-        "text": { "type": "string", "description": "Visible text (exact or part, any case; also matches an icon's description)" },
-        "id": { "type": "string", "description": "Resource id, e.g. btn_play or com.example:id/btn_play" },
-        "desc": { "type": "string", "description": "Content description (accessibility label)" },
-        "index": { "type": "integer", "description": "Which match when several fit (0 = best/first)" },
+        "text": { "type": "string", "description": "Visible text (part, any case)" },
+        "id": { "type": "string", "description": "Resource id, e.g. btn_play" },
+        "desc": { "type": "string", "description": "Accessibility label" },
+        "index": { "type": "integer", "description": "Which match (0 = best)" },
     });
     if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
         p.extend(e.clone());
@@ -380,12 +511,14 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "screenshot",
-            description: "See a phone's screen as an image. Use it for games and custom-drawn UI; for normal apps ui_tree is faster and gives exact tap points. The answer says how image pixels map to phone pixels.",
+            description: "The phone's screen as an image (for games; ui_tree is cheaper for apps). Says how image pixels map to phone pixels. An unchanged screen returns a line of text instead.",
             schema: schema(
                 true,
                 json!({
-                    "save": { "type": "boolean", "description": "Also keep a full-resolution PNG (in the test run's folder during a run)" },
-                    "max_size": { "type": "integer", "description": "Longest side of the returned image (default 1024)" },
+                    "region": { "type": "array", "items": { "type": "number" }, "description": "[x, y, w, h] in phone pixels: only this part, sharper" },
+                    "max_size": { "type": "integer", "description": "Longest side in pixels (default 640)" },
+                    "force": { "type": "boolean", "description": "Send it even if unchanged" },
+                    "save": { "type": "boolean", "description": "Also keep a full-size PNG" },
                 }),
                 &[],
             ),
@@ -396,11 +529,11 @@ fn tools() -> Vec<Tool> {
             description: "Tap the screen: at x,y (phone pixels), or on the element with this text / id / desc (its centre). long=true for a long press.",
             schema: schema(
                 true,
-                element_props(json!({
+                with_shot(element_props(json!({
                     "x": { "type": "number" }, "y": { "type": "number" },
                     "long": { "type": "boolean", "description": "Long press (0.8 s)" },
                     "duration_ms": { "type": "integer", "description": "Hold this long" },
-                })),
+                }))),
                 &[],
             ),
             request: pass!("tap"),
@@ -410,10 +543,10 @@ fn tools() -> Vec<Tool> {
             description: "Swipe from x1,y1 to x2,y2 (phone pixels). Scroll a list down: swipe from lower to higher on the screen (y1 > y2).",
             schema: schema(
                 true,
-                json!({
+                with_shot(json!({
                     "x1": { "type": "number" }, "y1": { "type": "number" }, "x2": { "type": "number" }, "y2": { "type": "number" },
                     "duration_ms": { "type": "integer", "description": "Default 300; longer is a slow drag" },
-                }),
+                })),
                 &["x1", "y1", "x2", "y2"],
             ),
             request: pass!("swipe"),
@@ -421,14 +554,24 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "type_text",
             description: "Type text into the focused field (tap the field first). enter=true presses Enter after.",
-            schema: schema(true, json!({ "text": { "type": "string" }, "enter": { "type": "boolean" } }), &["text"]),
+            schema: schema(true, with_shot(json!({ "text": { "type": "string" }, "enter": { "type": "boolean" } })), &["text"]),
             request: |a| ("type", a.clone()),
         },
         Tool {
             name: "press_key",
             description: "Press a key: back, home, enter, recents, power, delete, tab, escape, up, down, left, right, volume_up, volume_down, wakeup, or an Android key code.",
-            schema: schema(true, json!({ "key": { "type": ["string", "integer"] } }), &["key"]),
+            schema: schema(true, with_shot(json!({ "key": { "type": ["string", "integer"] } })), &["key"]),
             request: |a| ("key", a.clone()),
+        },
+        Tool {
+            name: "play",
+            description: "Several moves in one call, in order, e.g. steps=[{\"tap\":[540,1800]},{\"wait\":400},{\"swipe\":[200,1500,900,1500,150]},{\"hold\":[540,1800,1200]},{\"key\":\"back\"},{\"tap\":\"Play\"},{\"text\":\"abc\"}] (phone pixels; swipe's 5th number and wait are ms). Use with screenshot_after_ms.",
+            schema: schema(
+                true,
+                with_shot(json!({ "steps": { "type": "array", "items": { "type": "object" } } })),
+                &["steps"],
+            ),
+            request: pass!("play"),
         },
         Tool {
             name: "ui_tree",
@@ -639,7 +782,8 @@ mod tests {
                 let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 let r = match v["method"].as_str().unwrap() {
                     "screenshot" => json!({ "id": v["id"], "result": { "phone": "Moto", "path": png_s, "width": 1080, "height": 2400, "screen": [1080, 2400] } }),
-                    "tap" => json!({ "id": v["id"], "result": { "x": v["params"]["x"], "y": 5 } }),
+                    "tap" => json!({ "id": v["id"], "result": { "x": v["params"]["x"], "y": 5, "gone": null } }),
+                    "swipe" | "key" => json!({ "id": v["id"], "result": "ok" }),
                     _ => json!({ "id": v["id"], "error": "no such phone" }),
                 };
                 writeln!(w, "{r}").unwrap();
@@ -649,14 +793,33 @@ mod tests {
         unsafe { std::env::set_var("TEST_BED_SOCKET", &path) };
         let app = App::default();
         let r = call_tool(&app, &json!({ "name": "tap", "arguments": { "x": 7, "y": 5 } }));
-        assert_eq!(r["content"][0]["text"].as_str().unwrap().replace(char::is_whitespace, ""), r#"{"x":7,"y":5}"#);
+        assert_eq!(r["content"][0]["text"], r#"{"x":7,"y":5}"#, "compact, without nulls");
         let r = call_tool(&app, &json!({ "name": "shell", "arguments": { "command": "ls" } }));
         assert_eq!(r["isError"], true);
         assert_eq!(r["content"][0]["text"], "no such phone");
         let r = call_tool(&app, &json!({ "name": "screenshot", "arguments": {} }));
         assert_eq!(r["content"][0]["type"], "image");
         let note = r["content"][1]["text"].as_str().unwrap();
-        assert!(note.contains("image 461x1024") && note.contains("× 2.343"), "{note}");
+        assert!(note.contains("image 288x640") && note.contains("× 3.750"), "{note}");
+        // The same screen again: a line of text, not another image.
+        let r = call_tool(&app, &json!({ "name": "screenshot", "arguments": {} }));
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("unchanged"), "{r}");
+        let r = call_tool(&app, &json!({ "name": "screenshot", "arguments": { "force": true } }));
+        assert_eq!(r["content"][0]["type"], "image");
+        // A region: sharper, mapped back with its offset.
+        let r = call_tool(&app, &json!({ "name": "screenshot", "arguments": { "region": [100, 200, 540, 300] } }));
+        let note = r["content"][1]["text"].as_str().unwrap();
+        assert!(note.contains("image 540x300") && note.contains("(100,200) + image pixels × 1.000"), "{note}");
+        // An action with its screenshot in one call.
+        let r = call_tool(&app, &json!({ "name": "tap", "arguments": { "x": 7, "y": 5, "screenshot_after_ms": 0, "force": true } }));
+        assert_eq!(r["content"].as_array().unwrap().len(), 2, "{r}");
+        // play: several moves, then the screenshot (unchanged here).
+        let steps = json!([{ "tap": [1, 2] }, { "wait": 1 }, { "swipe": [1, 2, 3, 4, 100] }, { "hold": [5, 6, 700] }, { "key": "back" }]);
+        let r = call_tool(&app, &json!({ "name": "play", "arguments": { "steps": steps, "screenshot_after_ms": 0 } }));
+        assert_eq!(r["content"][0]["text"], "did 5 steps", "{r}");
+        assert!(r["content"][1]["text"].as_str().unwrap().contains("unchanged"), "{r}");
+        let r = call_tool(&app, &json!({ "name": "play", "arguments": { "steps": [{ "jump": 1 }] } }));
+        assert_eq!(r["isError"], true);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
