@@ -18,3 +18,8 @@ android-helper/build-native/
 /packaging/arch-ios/test-bed/
 /packaging/arch-ios/*.pkg.tar.*
 
+# AUR makepkg build output
+/packaging/aur/*/pkg/
+/packaging/aur/*/src/
+/packaging/aur/*/test-bed/
+/packaging/aur/*/*.pkg.tar.*

@@ -1,0 +1,225 @@
+TEST BED - WHAT NEEDS FIXING BEFORE PUBLISHING ON GOOGLE PLAY
+==============================================================
+Written December 16, 2026. Applies only to the Android phone app
+(android-helper/, package org.androidcontroller.keeper). Nothing here
+affects the desktop app, the GitHub APK as it is today, or Dimsplay.
+
+Re-check Google Play's current policies before starting: target-API and
+policy deadlines change every year.
+
+
+0. DECISION ALREADY MADE: TWO BUILDS (GRADLE PRODUCT FLAVORS)
+-------------------------------------------------------------
+android-helper/ is built today by build.sh with the plain SDK tools (no
+Gradle). Move it to Gradle with two product flavors:
+
+  play    targetSdk 36. Uploaded to Google Play as an AAB.
+          The Wi-Fi watchdog still detects a dropped connection, but
+          instead of switching Wi-Fi off and on it posts a notification
+          ("Wi-Fi dropped - tap to reconnect") that opens
+          Settings.Panel.ACTION_WIFI (fall back to
+          Settings.ACTION_WIFI_SETTINGS below Android 10).
+  github  targetSdk 28 and the automatic Wi-Fi off/on toggle, exactly as
+          today. Distributed only through GitHub releases and bundled in
+          the desktop app. Never uploaded to Play.
+
+  - Shared code stays in src/main. Only the watchdog's reconnect action
+    (one small class, e.g. WifiRecovery.reconnect(Context)) and targetSdk
+    live in the flavors. Today that action is in KeeperService.watchdog()
+    (calls Keeper.setWifi(false), then setWifi(true) after 3 s).
+  - Gradle and AGP are available offline: ~/.gradle has Gradle 8.10.2 to
+    9.6.1 and AGP 8.6.1 to 9.3.1 (Dimsplay uses Gradle 8.10.2 + AGP 8.7.3;
+    its wrapper can be copied).
+  - Native libs: point jniLibs at build-native/lib (built by native.sh).
+  - Things that depend on the current build output and must keep working:
+      crates/ac-device/src/manager.rs:71   include_bytes!(".../android-helper/dist/test-bed.apk")
+      crates/ac-device/src/manager.rs:2684 include_bytes!(".../android-helper/dist/test-bed-shot.jar")
+      packaging/arch/PKGBUILD:64, packaging/aur/test-bed-git/PKGBUILD:71
+      android-helper/README.md (build section), setup.sh
+    The github flavor's release APK must still land at dist/test-bed.apk.
+  - Signing: existing installs are signed with the Android debug key, so
+    the github flavor must keep that key or users can't update in place.
+    The play flavor is signed with a new upload key (keystore and
+    passwords kept out of git, e.g. keystore.properties) and Play App
+    Signing.
+  - Bump versionCode (currently 14) for the first Play release.
+
+
+1. TARGET API 36 CHANGES (shared code; must stay correct on target 28)
+----------------------------------------------------------------------
+Google Play only accepts new apps and updates that target a recent API
+level (Android 16 / API 36 as of the August 2026 deadline).
+
+  a) Screen capture (Android 14+): a foreground service of type
+     mediaProjection must be running BEFORE getMediaProjection() is called.
+       - Manifest: add FOREGROUND_SERVICE_MEDIA_PROJECTION, and give
+         DirectService foregroundServiceType="specialUse|mediaProjection".
+       - DirectService.java:108 calls startForeground(NOTIFICATION,
+         notification()) with no type. On target 34+ that means "all
+         manifest types" and throws before capture is granted. Pass
+         FOREGROUND_SERVICE_TYPE_SPECIAL_USE explicitly, then after the
+         user grants capture (ProjectionActivity -> Projection.granted)
+         call startForeground again with SPECIAL_USE | MEDIA_PROJECTION,
+         and only then getMediaProjection().
+       - Projection.used() already handles one session per grant.
+
+  b) Storage: WRITE_EXTERNAL_STORAGE does nothing once targetSdk >= 29.
+       - Receiver.java:73 writes straight to
+         getExternalStoragePublicDirectory(DOWNLOADS). Route Android 10+
+         through Saved.java (MediaStore), like screenshots already do.
+       - Declare WRITE_EXTERNAL_STORAGE with android:maxSdkVersion="28".
+       - Hide or skip the storage requests on Android 10+:
+         MainActivity.java:241 and :271 ("Allow receiving files"),
+         MonitorActivity.java:359, RemoteActivity.java:984.
+
+  c) Runtime broadcast receivers (Android 14+):
+       - Receiver.java:205 registerReceiver(r, new IntentFilter(ACTION_INSTALLED))
+         needs Context.RECEIVER_NOT_EXPORTED on API 33+.
+       - The install-result PendingIntent (Receiver.java:214-216) is
+         FLAG_MUTABLE; on target 34+ a mutable PendingIntent must wrap an
+         explicit intent: add setPackage(getPackageName()) to `cb`.
+
+  d) Package visibility (Android 11+): Apps.java:72
+     getInstalledApplications(0) only returns visible apps. Add to the
+     manifest:
+       <queries><intent>
+         <action android:name="android.intent.action.MAIN"/>
+         <category android:name="android.intent.category.LAUNCHER"/>
+       </intent></queries>
+     Do NOT add QUERY_ALL_PACKAGES (restricted on Play; Test Bed's use
+     doesn't fit the allowed list).
+
+  e) Edge-to-edge (forced on target 35+, no opt-out on 36): MainActivity's
+     content will draw under the status and navigation bars. Apply window
+     insets as padding on the root view. Check the top bars in
+     RemoteActivity and MonitorActivity against display cutouts.
+
+  f) Predictive back (Android 16, target 36): onBackPressed() stops being
+     called, which breaks "Back twice to disconnect"
+     (RemoteActivity.java:272, MonitorActivity.java:409). Either add
+     android:enableOnBackInvokedCallback="false" to <application>, or move
+     to OnBackInvokedCallback.
+
+  g) Background foreground-service starts (Android 12+): starting a
+     foreground service from the background throws
+     ForegroundServiceStartNotAllowedException. Check every
+     startForegroundService call (Keeper.java:102, Direct.java:67,
+     MonitorService.java:31), especially the
+     org.androidcontroller.keeper.START broadcast that setup.sh sends.
+     BOOT_COMPLETED is exempt, and specialUse may still start from boot on
+     Android 15; mediaProjection may not.
+
+  h) Test both flavors on Android 6, 10, 14 and 16 devices/emulators.
+
+
+2. ACCESSIBILITY SERVICE (Google Play Accessibility API policy)
+---------------------------------------------------------------
+Test Bed's InputService is not an accessibility tool, can read window
+content (res/xml/accessibility_service.xml: canRetrieveWindowContent=true,
+flagRetrieveInteractiveWindows) and performs gestures. Play requires:
+
+  - A prominent in-app disclosure plus consent BEFORE sending the user to
+    Accessibility settings. Today "Turn on touch control"
+    (MainActivity.java:266) opens Settings.ACTION_ACCESSIBILITY_SETTINGS
+    directly - this will be rejected. Add a dialog that:
+      * says Test Bed uses the Accessibility Service API,
+      * says what it does: lets a PC you paired tap, swipe and type on
+        this phone, and lets that PC's app-testing tools read what is on
+        screen (elements, pop-ups, notifications),
+      * says what it collects and where it goes: screen content goes only
+        to the paired PC, never to Pocket Studios or anyone else,
+      * has an explicit "Agree" button (and a decline/cancel option);
+        only "Agree" opens Accessibility settings.
+    Dimsplay's "Turn on Extra dark?" dialog is a working example.
+  - Play Console > App content > Accessibility API declaration, with a
+    short video showing the disclosure and the feature in use.
+  - Keep the declaration, the disclosure, the service description string
+    (accessibility_description) and the Privacy Policy saying the same
+    thing.
+  - Do not use the service to act on its own (Play's policy forbids
+    autonomous actions); every action must come from the user's paired PC.
+
+
+3. OTHER RESTRICTED / SENSITIVE PERMISSIONS
+-------------------------------------------
+  - REQUEST_INSTALL_PACKAGES: needs a Play Console declaration. Justify it
+    as core functionality: installing apps the user sends from their own
+    PC. Never use it to update Test Bed itself.
+  - REQUEST_DELETE_PACKAGES: normal permission (Android shows a confirm
+    dialog); no declaration, but mention it in the listing.
+  - REQUEST_IGNORE_BATTERY_OPTIMIZATIONS: restricted on Play. Easiest fix:
+    remove the permission and make "Allow running in background"
+    (MainActivity.java:107-113) open
+    Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS directly. Or
+    keep it and justify it in Play Console.
+  - FOREGROUND_SERVICE_SPECIAL_USE (KeeperService, DirectService,
+    MonitorService) and FOREGROUND_SERVICE_MEDIA_PROJECTION: Play Console
+    > App content > Foreground service permissions, with a description
+    and video for each. The PROPERTY_SPECIAL_USE_FGS_SUBTYPE strings in
+    the manifest should match what you write there.
+  - WRITE_SECURE_SETTINGS (granted over adb) and the DUMP-protected
+    MonitorActivity: allowed, but expect review questions about keeping
+    wireless debugging on. Explain it in the listing and the review notes.
+  - KILL_BACKGROUND_PROCESSES, CHANGE_WIFI_*: normal permissions.
+
+
+4. PACKAGING
+------------
+  - Play requires an Android App Bundle (.aab) for new apps:
+    ./gradlew bundlePlayRelease.
+  - 16 KB page sizes (required for apps targeting Android 15+ with native
+    code): arm64-v8a/libtestbed_remote.so is already aligned (0x4000).
+    armeabi-v7a is 32-bit and exempt. AGP stores .so files uncompressed
+    and aligned; check with `zipalign -c -P 16 -v 4` on the universal APK.
+  - App name, icon (512x512), feature graphic, screenshots, short and
+    full description for the store listing.
+
+
+5. PRIVACY POLICY, DATA SAFETY AND IN-APP LINKS
+-----------------------------------------------
+The website's privacy.html (PocketStudiosWeb repo) currently says Test
+Bed's data travels only on your local network and never reaches a third
+party. That is not accurate for Remote PCs on other networks. Fix it
+before publishing (describe Test Bed once):
+
+  - Remote PCs on other networks connect through iroh's public relay
+    servers (crates/ac-remote/src/internet.rs: RelayMode::Default, run
+    by n0, the company behind iroh). The traffic is end-to-end encrypted,
+    so the relay can't read it, but it sees IP addresses and connection
+    metadata. Name this in the policy, and fix the "Internet and network
+    access" bullet, which says Test Bed connects only on the local
+    network.
+  - Keep the existing Test Bed accessibility and install/uninstall
+    bullets in line with whatever the disclosure dialog says.
+  - Note that the GitHub build can also turn Wi-Fi off and on to recover
+    from a dropped connection.
+  - Update the effective date; update PolicyGuideLine.txt if rules change.
+
+Data safety form (Play Console > App content):
+  - No ads or analytics in Test Bed, so Pocket Studios collects nothing.
+  - Check Google's current definitions for data sent end-to-end encrypted
+    to the user's own devices and through a relay. If in doubt, declare
+    it as transferred, not shared, with encryption in transit = Yes.
+  - The answers must match the Privacy Policy.
+
+In the app (PolicyGuideLine.txt section 7): add "Privacy Policy" and
+"Terms of Service" links
+(https://pocketstudiosllc.github.io/Website/privacy.html and
+.../terms/test-bed.html) plus the developer name and support email to a
+settings/about screen. Update terms/test-bed.html (via the website's
+scripts/build_terms.py) to say "including through Google Play".
+
+
+6. PLAY CONSOLE CHECKLIST
+-------------------------
+  [ ] Privacy policy URL set
+  [ ] Ads: No
+  [ ] Target audience: 18+ / 13+ (developer tool, not for children)
+  [ ] Content rating questionnaire
+  [ ] Data safety form (section 5)
+  [ ] Accessibility API declaration + video (section 2)
+  [ ] REQUEST_INSTALL_PACKAGES declaration (section 3)
+  [ ] Foreground service declarations + videos (section 3)
+  [ ] App access: instructions so reviewers can test without a paired PC,
+      or a video showing pairing with Test Bed on a PC
+  [ ] Upload the play flavor AAB, signed with the upload key
