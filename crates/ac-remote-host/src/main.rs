@@ -43,6 +43,24 @@ enum Cmd {
     Stop,
     /// List monitors that can be streamed.
     Monitors,
+    /// Float's virtual display (Windows; install and remove need
+    /// administrator rights, which the installer asks for).
+    #[cfg(windows)]
+    Display {
+        #[command(subcommand)]
+        what: DisplayCmd,
+    },
+}
+
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum DisplayCmd {
+    /// Install the Virtual Display Driver from a folder holding MttVDD.inf.
+    Install { dir: std::path::PathBuf },
+    /// Remove its device.
+    Remove,
+    /// Say whether it's installed and on.
+    Status,
 }
 
 /// Logs go to stderr, or on Windows, for the background service, to
@@ -182,6 +200,28 @@ async fn main() -> Result<()> {
             print(cli.json, &v, |v| println!("{}", if v["quitting"] == json!(true) { "Stopping." } else { "Daemon not running." }));
             Ok(())
         }
+        #[cfg(windows)]
+        Cmd::Display { what } => match what {
+            DisplayCmd::Install { dir } => {
+                ac_remote_host::virtual_display::install(&dir)?;
+                println!("Virtual display installed.");
+                Ok(())
+            }
+            DisplayCmd::Remove => {
+                ac_remote_host::virtual_display::remove()?;
+                println!("Virtual display removed.");
+                Ok(())
+            }
+            DisplayCmd::Status => {
+                let d = ac_remote_host::virtual_display::find();
+                let v = json!({ "installed": d.is_some(), "on": d.as_ref().is_some_and(|d| d.attached), "name": d.as_ref().map(|d| d.name()) });
+                print(cli.json, &v, |_| match &d {
+                    Some(d) => println!("Installed as {} ({})", d.name(), if d.attached { "on" } else { "off" }),
+                    None => println!("Not installed."),
+                });
+                Ok(())
+            }
+        },
         Cmd::Monitors => {
             let mons = ac_remote_host::monitors::list()?;
             let v = json!(mons.iter().map(|m| &m.info).collect::<Vec<_>>());

@@ -88,9 +88,22 @@ fn parse(json: &[u8]) -> Result<Vec<Monitor>> {
 /// Names of the virtual monitors Float makes ([`crate::window::stage`]).
 pub const FLOAT_PREFIX: &str = "TBF-";
 
+/// Monitors lent to a floated window that aren't named for it (Windows'
+/// virtual display, `DISPLAY7`).
+static LENT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Marks monitor `name` as holding a floated window, or not any more.
+pub fn lend(name: &str, lent: bool) {
+    let mut l = LENT.lock().unwrap();
+    l.retain(|n| n != name);
+    if lent {
+        l.push(name.to_string());
+    }
+}
+
 /// A virtual monitor holding a floated window: never the PC's own screen.
 pub fn is_float_output(name: &str) -> bool {
-    name.starts_with(FLOAT_PREFIX)
+    name.starts_with(FLOAT_PREFIX) || LENT.lock().unwrap().iter().any(|n| n == name)
 }
 
 /// Pick a monitor by name, falling back to the focused one, then the first.

@@ -24,4 +24,6 @@ pub mod local_input;
 pub mod monitors;
 pub mod server;
 pub mod stream;
+#[cfg(windows)]
+pub mod virtual_display;
 pub mod window;

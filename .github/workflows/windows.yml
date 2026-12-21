@@ -32,6 +32,8 @@ jobs:
           update: true
           install: >-
             zip
+            unzip
+            curl
           pacboy: >-
             rust:p
             clang:p
@@ -97,6 +99,16 @@ jobs:
           reach it from another network, also turn on "Allow access from
           other networks" and send the invite code to the other computer.
           EOF
+          # Float's own monitor: the Virtual Display Driver (MIT), which the
+          # installer offers to install, with Test Bed's sizes.
+          vdd=26.12.3
+          curl -fsSL -o vdd.zip "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/$vdd/VirtualDisplayDriver-x64.Driver.Only.zip"
+          echo "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066  vdd.zip" | sha256sum -c -
+          mkdir -p "$out/driver"
+          unzip -qj vdd.zip -d "$out/driver"
+          cp packaging/windows/vdd_settings.xml "$out/driver/vdd_settings.xml"
+          curl -fsSL -o "$out/driver/LICENSE.txt" "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/$vdd/LICENSE"
+          rm vdd.zip
           version="${GITHUB_REF_NAME#v}"
           [ "$GITHUB_REF_TYPE" = tag ] || version="dev-${GITHUB_SHA:0:7}"
           (cd dist && zip -qr "../TestBed-windows-x64-$version.zip" TestBed)

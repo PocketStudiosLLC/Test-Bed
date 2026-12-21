@@ -479,6 +479,8 @@ impl Host {
         // input lands.
         let float = Arc::new(Mutex::new(None::<Arc<StreamControl>>));
         let float_target = Arc::new(Mutex::new(None::<crate::input::Target>));
+        // While a button is held: where the floated window was at the press.
+        let float_grip = Arc::new(Mutex::new(Grip::default()));
         // The floated window's virtual monitor, if it has one (dropped last,
         // after the stream: see `StopFloat`).
         let staged = Arc::new(Mutex::new(None::<crate::window::Stage>));
@@ -586,6 +588,7 @@ impl Host {
             let conn = conn.clone();
             let host = self.clone();
             let float_target = float_target.clone();
+            let float_grip = float_grip.clone();
             async move {
                 loop {
                     let d = conn.read_datagram().await?;
@@ -595,7 +598,7 @@ impl Host {
                                 Motion::Abs { seq, x, y } => i.motion_abs(seq, x, y),
                                 Motion::Rel { seq, dx, dy } => i.motion_rel(seq, dx, dy),
                                 Motion::Float { seq, x, y } => match *float_target.lock().unwrap() {
-                                    Some(t) => i.motion_abs_in(seq, x, y, t),
+                                    Some(t) => i.motion_abs_in(seq, x, y, float_grip.lock().unwrap().held_at.unwrap_or(t)),
                                     None => Ok(()),
                                 },
                             };
@@ -655,9 +658,13 @@ impl Host {
                     };
                     match msg {
                         ClientMsg::Key { code, pressed } => inject(&mut |i| i.key(code, pressed)),
-                        ClientMsg::Button { code, pressed } => inject(&mut |i| i.button(code, pressed)),
+                        ClientMsg::Button { code, pressed } => {
+                            float_grip.lock().unwrap().button(code, pressed, *float_target.lock().unwrap());
+                            inject(&mut |i| i.button(code, pressed))
+                        }
                         ClientMsg::Scroll { v120_x, v120_y } => inject(&mut |i| i.scroll(v120_x, v120_y)),
                         ClientMsg::ReleaseAll => {
+                            *float_grip.lock().unwrap() = Grip::default();
                             if let Some(i) = host.injector.lock().unwrap().as_mut() {
                                 i.release_all();
                             }
@@ -973,6 +980,35 @@ impl Host {
 /// Float's picker shows this many recent folders.
 const RECENT_FOLDERS: usize = 30;
 
+/// Pins the floated window's input while a button is held. Float shows the
+/// window alone, so dragging it by its title bar moved it under the pointer;
+/// following it at once put the pointer further along, which moved it again,
+/// and it ran off until the drag ended. Held at the press, the drag moves the
+/// window as it would on the PC's own screen.
+#[derive(Default)]
+struct Grip {
+    /// The buttons down, one bit each.
+    held: u64,
+    held_at: Option<crate::input::Target>,
+}
+
+impl Grip {
+    fn button(&mut self, code: u16, pressed: bool, now: Option<crate::input::Target>) {
+        let bit = 1u64 << (code % 64);
+        if pressed {
+            if self.held == 0 {
+                self.held_at = now;
+            }
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+            if self.held == 0 {
+                self.held_at = None;
+            }
+        }
+    }
+}
+
 /// Stops streaming the floated window, if one was.
 fn stop_float(float: &Mutex<Option<Arc<StreamControl>>>, target: &Mutex<Option<crate::input::Target>>) {
     if let Some(c) = float.lock().unwrap().take() {
@@ -1138,4 +1174,28 @@ fn notify(text: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grip;
+    use crate::input::Target;
+
+    fn at(x: i32) -> Option<Target> {
+        Some(Target { layout_x: 0, layout_y: 0, layout_w: 100, layout_h: 100, mon_x: x, mon_y: 0, mon_w: 10, mon_h: 10 })
+    }
+
+    #[test]
+    fn grip_holds_the_press_position_until_every_button_is_up() {
+        let mut g = Grip::default();
+        g.button(272, true, at(1));
+        g.button(273, true, at(5)); // a second button keeps the first press's
+        assert_eq!(g.held_at, at(1));
+        g.button(272, false, at(9));
+        assert_eq!(g.held_at, at(1));
+        g.button(273, false, at(9));
+        assert_eq!(g.held_at, None);
+        g.button(272, true, at(9));
+        assert_eq!(g.held_at, at(9));
+    }
 }

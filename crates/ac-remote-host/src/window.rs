@@ -74,8 +74,9 @@ pub fn open_folder(path: &str) -> Result<Window> {
 /// cover it or take its clicks, and its menus and dialogs show too.
 ///
 /// Dropping it puts the window back on the workspace it came from and removes
-/// the monitor. Hyprland only; elsewhere [`stage`] fails and the window
-/// floats in place.
+/// the monitor. On Windows the monitor is the Virtual Display Driver's,
+/// turned on for the window ([`crate::virtual_display`]); without it, or
+/// elsewhere, [`stage`] fails and the window floats in place.
 pub struct Stage {
     /// The virtual monitor's output name (`TBF-1`).
     pub output: String,
@@ -84,6 +85,13 @@ pub struct Stage {
     home: Option<i64>,
     /// Maximised by [`stage`] (and so un-maximised when put back).
     maximised: bool,
+    /// Where the window was (x, y, width, height), and whether it was
+    /// maximised there.
+    #[cfg(windows)]
+    was: (i32, i32, i32, i32, bool),
+    /// The monitor was off before, and goes off again.
+    #[cfg(windows)]
+    turn_off: bool,
 }
 
 impl Drop for Stage {
@@ -590,15 +598,64 @@ mod imp {
         Ok(())
     }
 
-    /// Windows can't make a monitor without a display driver: the window
-    /// floats in place.
-    pub fn stage(_id: u64) -> Result<super::Stage> {
-        bail!("virtual monitors need Hyprland")
+    /// The window's place when not maximised: `(x, y, width, height)`.
+    fn normal_place(h: HWND) -> Option<(i32, i32, i32, i32)> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        let mut p = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        unsafe { GetWindowPlacement(h, &mut p) }.ok()?;
+        let r = p.rcNormalPosition;
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
 
-    pub fn unstage(_s: &super::Stage) {}
+    /// Moves the window alone onto the Virtual Display Driver's monitor,
+    /// turned on at a size it fits, and maximises it there.
+    pub fn stage(id: u64) -> Result<super::Stage> {
+        use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE};
+        let h = hwnd(id);
+        let win = describe(h).context("the window closed")?;
+        let was_max = unsafe { IsZoomed(h) }.as_bool();
+        let (x, y, w, hgt) = normal_place(h).unwrap_or((win.x, win.y, win.width as i32, win.height as i32));
+        let (output, turn_off) = crate::virtual_display::turn_on(win.width, win.height)?;
+        crate::monitors::lend(&output, true);
+        // From here on, dropping the stage puts it all back.
+        let stage = super::Stage { output: output.clone(), window: id, home: None, maximised: true, was: (x, y, w, hgt, was_max), turn_off };
+        let mons = crate::monitors::list()?;
+        let dest = mons.iter().find(|m| m.info.name == output).context("the virtual display went away")?;
+        move_to(&win, dest)?;
+        unsafe {
+            let _ = ShowWindow(h, SW_MAXIMIZE);
+        }
+        tracing::info!("floating {:?} on virtual display {output} ({}x{})", win.title, dest.info.width, dest.info.height);
+        Ok(stage)
+    }
 
-    pub fn remove_leftover_stages() {}
+    /// Puts the window back where it was and turns the monitor off again.
+    pub fn unstage(s: &super::Stage) {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE};
+        let h = hwnd(s.window);
+        if unsafe { IsWindow(Some(h)) }.as_bool() {
+            let (x, y, w, hgt, was_max) = s.was;
+            unsafe {
+                let _ = ShowWindow(h, SW_RESTORE);
+                let _ = SetWindowPos(h, None, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE);
+                if was_max {
+                    let _ = ShowWindow(h, SW_MAXIMIZE);
+                }
+            }
+        }
+        if s.turn_off {
+            if let Err(e) = crate::virtual_display::turn_off() {
+                tracing::warn!("{e:#}");
+            }
+        }
+        crate::monitors::lend(&s.output, false);
+    }
+
+    /// The virtual display a crash left on goes off (its windows move to the
+    /// other monitors with it).
+    pub fn remove_leftover_stages() {
+        crate::virtual_display::turn_off_leftover();
+    }
 
     /// Brings `id` to the front. Windows lets only the foreground's own
     /// thread do that freely, so this thread joins its input for a moment.

@@ -5,7 +5,7 @@ members = ["crates/*", "app"]
 exclude = ["ios"]
 
 [workspace.package]
-version = "2.10.0"
+version = "2.10.1"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"

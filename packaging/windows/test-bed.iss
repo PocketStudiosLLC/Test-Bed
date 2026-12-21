@@ -41,6 +41,8 @@ UninstallDisplayName=Test Bed
 
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
+; Float's own monitor (Windows can't make one without a display driver).
+Name: virtualdisplay; Description: "Virtual display for Float, so a floated window leaves your screen (installs the open-source Virtual Display Driver; asks for administrator rights)"; Check: not VirtualDisplayInstalled
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
@@ -60,6 +62,7 @@ Name: "{autodesktop}\Test Bed"; Filename: "{app}\bin\test-bed.exe"; WorkingDir: 
 Filename: "{app}\bin\test-bed-share.exe"; Parameters: "run"; Flags: nowait runhidden; Check: ShareWasOn
 ; It ran as administrator: start the task again (no prompt needed).
 Filename: "{sys}\schtasks.exe"; Parameters: "/Run /TN ""Test Bed Share"""; Flags: runhidden; Check: AdminShareWasOn
+Filename: "{app}\bin\test-bed-share.exe"; Parameters: "display install ""{app}\driver"""; Verb: runas; Flags: shellexec waituntilterminated runhidden; StatusMsg: "Installing the virtual display..."; Tasks: virtualdisplay
 Filename: "{app}\bin\test-bed.exe"; Description: "Open Test Bed"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -67,6 +70,7 @@ Filename: "{app}\bin\test-bed.exe"; Description: "Open Test Bed"; Flags: nowait 
 Filename: "{app}\bin\test-bed-share.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "AskShareToStop"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM test-bed-share.exe"; Flags: runhidden; RunOnceId: "StopShare"
 Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v ""Test Bed Share"" /f"; Flags: runhidden; RunOnceId: "RemoveSignIn"
+Filename: "{app}\bin\test-bed-share.exe"; Parameters: "display remove"; Verb: runas; Flags: shellexec waituntilterminated runhidden; RunOnceId: "RemoveDisplay"; Check: DisplayMayBeOurs
 
 [Code]
 const
@@ -75,6 +79,19 @@ const
 var
   WasSharing: Boolean;
   WasAdminSharing: Boolean;
+
+// Installed before (by Test Bed or by hand): not offered again.
+function VirtualDisplayInstalled: Boolean;
+begin
+  Result := FileExists('C:\VirtualDisplayDriver\MttVDD.inf');
+end;
+
+// Installed now, or by an earlier Test Bed (not by hand): the uninstaller
+// removes it.
+function DisplayMayBeOurs: Boolean;
+begin
+  Result := FileExists('C:\VirtualDisplayDriver\installed-by-test-bed') or WizardIsTaskSelected('virtualdisplay');
+end;
 
 function ShareWasOn: Boolean;
 begin

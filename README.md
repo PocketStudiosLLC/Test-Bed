@@ -96,8 +96,13 @@ window moves alone onto a virtual monitor of its own (beside the PC's real
 screens, the size the window was), and the float window shows that monitor,
 menus and dialogs included. Nothing open on the PC's own screens can cover it
 or take its clicks, and it goes back where it was when the float closes (that
-needs a Test Bed newer than 2.6.2 on the PC). A Windows PC streams just that
-window, in place. Either way it stays live while the PC tab shows something
+needs a Test Bed newer than 2.6.2 on the PC). A Windows PC does the same with
+the virtual display Test Bed's installer offers ("Virtual display for Float",
+the open-source Virtual Display Driver; it asks for administrator rights once):
+the display stays off until a window floats, comes on at the smallest size the
+window fits in, and goes off again after (Test Bed 2.10.1 or newer on the PC).
+Without it, a Windows PC streams just that window, moving it to another real
+monitor if there is one. Either way it stays live while the PC tab shows something
 else. Keys and clicks in the float window focus that window on the PC. Using the PC tab again puts back the
 window that was in front before. Hyprland's shortcuts stay with this PC in
 the float window. Its toolbar has Fullscreen, a camera button that saves
