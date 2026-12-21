@@ -33,8 +33,9 @@ pub enum NetEvent {
     Connecting { attempt: u32 },
     /// `host_os` is `std::env::consts::OS` on the host, if it said;
     /// `float_window`, whether it can stream a window by itself;
-    /// `sharp_text`, whether it takes [`ClientMsg::SharpText`].
-    Connected { host_name: String, monitors: Vec<MonitorInfo>, host_os: Option<String>, float_window: bool, sharp_text: bool },
+    /// `sharp_text`, whether it takes [`ClientMsg::SharpText`];
+    /// `float_picker`, whether it lists what Float could show.
+    Connected { host_name: String, monitors: Vec<MonitorInfo>, host_os: Option<String>, float_window: bool, sharp_text: bool, float_picker: bool },
     Stream { monitor: String, width: u32, height: u32, fps: u32 },
     Frame { meta: FrameMeta, data: Vec<u8> },
     /// A frame of the floated window ([`ClientMsg::Float`]).
@@ -43,6 +44,8 @@ pub enum NetEvent {
     Floating { window: u64, title: String, width: u32, height: u32 },
     /// The floated window's stream ended, or never started (`window` 0): why.
     FloatEnded { window: u64, text: String },
+    /// For [`ClientMsg::ListWindows`]: the host's open windows and recent folders.
+    Windows { windows: Vec<crate::proto::WindowEntry>, folders: Vec<String> },
     /// One Opus packet of desktop audio.
     Audio { seq: u32, data: Vec<u8> },
     /// Latest clock sync: RTT and host-minus-client clock offset.
@@ -369,13 +372,14 @@ async fn run_session(
     let welcome = read_msg_rest::<HostMsg>(&mut recv);
     match tokio::time::timeout(Duration::from_secs(3), welcome).await.map_err(|_| anyhow!("host did not answer"))?? {
         Some((HostMsg::Welcome { host_name, monitors, .. }, rest)) => {
-            let (extras, features) = crate::proto::decode_welcome_extras(&rest);
+            let (extras, features, more) = crate::proto::decode_welcome_all(&rest);
             events(NetEvent::Connected {
                 host_name,
                 monitors,
                 host_os: extras.map(|e| e.os),
                 float_window: features.float_window,
                 sharp_text: features.sharp_text,
+                float_picker: more.float_picker,
             })
         }
         Some((HostMsg::Error { text }, _)) => return Ok(Ended::Fatal(text)),
@@ -448,6 +452,7 @@ async fn run_session(
                     HostMsg::SwitchRefused { text } => events(NetEvent::SwitchRefused(text)),
                     HostMsg::Floating { window, title, width, height } => events(NetEvent::Floating { window, title, width, height }),
                     HostMsg::FloatEnded { window, text } => events(NetEvent::FloatEnded { window, text }),
+                    HostMsg::Windows { windows, folders } => events(NetEvent::Windows { windows, folders }),
                 }
             }
             anyhow::Ok(Ended::Retry("host closed the session".into()))

@@ -2,8 +2,13 @@
 //! viewer. The PC lists one folder at a time; the files and folders ticked
 //! are copied by the viewer to the folder chosen at the bottom (Downloads
 //! unless changed; the choice is remembered).
+//!
+//! It opens in the folder it showed last for that PC. The search box filters
+//! the folder shown by name, and the column headings sort it (Name, Size,
+//! Modified; click again to reverse). Folders stay above files.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,17 +31,67 @@ pub struct Ask {
     pub closed: Box<dyn Fn()>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortBy {
+    Name,
+    Size,
+    Modified,
+}
+
+impl SortBy {
+    /// Which way a column sorts when first clicked: names A→Z, the
+    /// largest and newest first.
+    fn starts_ascending(self) -> bool {
+        self == SortBy::Name
+    }
+}
+
+/// Folders first, then by `by`.
+pub fn compare(a: &DirEntry, b: &DirEntry, by: SortBy, ascending: bool) -> Ordering {
+    let name = || a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name));
+    let order = match by {
+        SortBy::Name => name(),
+        SortBy::Size => a.size.cmp(&b.size).then_with(name),
+        SortBy::Modified => a.modified.cmp(&b.modified).then_with(name),
+    };
+    b.dir.cmp(&a.dir).then(if ascending { order } else { order.reverse() })
+}
+
+/// Whether `e` matches what's typed in the search box.
+pub fn matches(e: &DirEntry, search: &str) -> bool {
+    let search = search.trim();
+    search.is_empty() || e.name.to_lowercase().contains(&search.to_lowercase())
+}
+
 struct State {
     /// The listing asked for last; older answers are ignored.
     waiting: u64,
     next_id: u64,
     listing: Option<Listing>,
-    /// Rows shown, in order (hidden entries may be left out).
+    /// Rows shown, in order (hidden and unmatched entries left out).
     shown: Vec<DirEntry>,
     picked: BTreeSet<String>,
     /// `Place` paths, in the dropdown's order (after "Go to…").
     places: Vec<String>,
+    sort: SortBy,
+    ascending: bool,
+    /// Opened at the folder it showed last; home if that fails.
+    from_last: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { waiting: 0, next_id: 0, listing: None, shown: Vec::new(), picked: BTreeSet::new(), places: Vec::new(), sort: SortBy::Name, ascending: true, from_last: false }
+    }
+}
+
+/// A column heading: a flat button with the sort arrow.
+struct Heading {
+    button: gtk::Button,
+    label: gtk::Label,
+    arrow: gtk::Image,
+    by: SortBy,
+    title: &'static str,
 }
 
 pub struct Browser {
@@ -50,10 +105,18 @@ pub struct Browser {
     places: gtk::DropDown,
     spinner: adw::Spinner,
     receive: gtk::Button,
+    search: gtk::SearchEntry,
     show_hidden: gtk::CheckButton,
     omitted: gtk::Label,
     dest_label: gtk::Label,
     dest: RefCell<PathBuf>,
+    headings: Vec<Heading>,
+    /// Column widths shared by the headings and the rows.
+    size_group: gtk::SizeGroup,
+    date_group: gtk::SizeGroup,
+    tail_group: gtk::SizeGroup,
+    /// The PC's fingerprint, for remembering its last folder.
+    host_key: String,
     /// Setting the dropdown from code, not the user.
     quiet: Cell<bool>,
     state: RefCell<State>,
@@ -61,7 +124,7 @@ pub struct Browser {
 }
 
 impl Browser {
-    pub fn open(parent: &impl IsA<gtk::Widget>, host_name: &str, ask: Ask) -> Rc<Self> {
+    pub fn open(parent: &impl IsA<gtk::Widget>, host_name: &str, host_key: &str, ask: Ask) -> Rc<Self> {
         let up = gtk::Button::builder().icon_name("go-up-symbolic").tooltip_text("Parent folder").sensitive(false).build();
         let places = gtk::DropDown::from_strings(&["Go to…"]);
         places.set_tooltip_text(Some("Folders on this PC"));
@@ -83,6 +146,47 @@ impl Browser {
             .margin_bottom(6)
             .css_classes(["dim-label", "monospace"])
             .build();
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search this folder")
+            .hexpand(true)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_bottom(6)
+            .build();
+        search.update_property(&[gtk::accessible::Property::Label("Search this folder by name")]);
+
+        let size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let date_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let tail_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let heading = |title: &'static str, by: SortBy, xalign: f32| {
+            let label = gtk::Label::builder().label(title).xalign(xalign).hexpand(true).css_classes(["caption-heading"]).build();
+            let arrow = gtk::Image::builder().pixel_size(12).visible(false).build();
+            let inner = gtk::Box::builder().spacing(4).build();
+            if xalign > 0.5 {
+                inner.append(&arrow);
+                inner.append(&label);
+            } else {
+                inner.append(&label);
+                inner.append(&arrow);
+            }
+            let button = gtk::Button::builder().child(&inner).css_classes(["flat"]).tooltip_text(format!("Sort by {}", title.to_lowercase())).build();
+            Heading { button, label, arrow, by, title }
+        };
+        let headings = vec![heading("Name", SortBy::Name, 0.0), heading("Size", SortBy::Size, 1.0), heading("Modified", SortBy::Modified, 1.0)];
+        headings[0].button.set_hexpand(true);
+        size_group.add_widget(&headings[1].button);
+        date_group.add_widget(&headings[2].button);
+        let tail = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tail_group.add_widget(&tail);
+        let heading_line = gtk::Box::builder().spacing(4).margin_start(4).margin_end(4).build();
+        for h in &headings {
+            heading_line.append(&h.button);
+        }
+        heading_line.append(&tail);
+        // In a list of its own, so it lines up with the rows' padding.
+        let heading_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["navigation-sidebar"]).build();
+        heading_list.append(&gtk::ListBoxRow::builder().child(&heading_line).activatable(false).focusable(false).build());
+
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["navigation-sidebar"]).build();
         let scroller = gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
         let status = adw::StatusPage::builder().icon_name("folder-open-symbolic").title("Loading…").build();
@@ -116,6 +220,9 @@ impl Browser {
 
         let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
         body.append(&path);
+        body.append(&search);
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        body.append(&heading_list);
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         body.append(&stack);
         body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -129,10 +236,12 @@ impl Browser {
         view.set_content(Some(&toasts));
         let dialog = adw::Dialog::builder()
             .title(format!("Receive files from {host_name}"))
-            .content_width(600)
-            .content_height(600)
+            .content_width(720)
+            .content_height(640)
             .child(&view)
             .build();
+        // Typing anywhere in the dialog searches.
+        search.set_key_capture_widget(Some(&dialog));
 
         let b = Rc::new(Self {
             dialog,
@@ -145,10 +254,16 @@ impl Browser {
             places,
             spinner,
             receive,
+            search,
             show_hidden,
             omitted,
             dest_label,
             dest: RefCell::new(dest),
+            headings,
+            size_group,
+            date_group,
+            tail_group,
+            host_key: host_key.to_string(),
             quiet: Cell::new(false),
             state: RefCell::default(),
             ask,
@@ -184,9 +299,11 @@ impl Browser {
                     let dir = b.state.borrow().listing.as_ref().map(|l| l.path.clone()).unwrap_or_default();
                     b.request(dir, Some(e.name));
                 }
-                Some(_) => {
-                    if let Some(check) = row.child().and_then(|c| c.last_child()).and_downcast::<gtk::CheckButton>() {
-                        check.set_active(!check.is_active());
+                Some(e) => {
+                    let on = !b.state.borrow().picked.contains(&e.name);
+                    b.pick(&e.name, on);
+                    if let Some(check) = row.child().and_then(|c| c.last_child()).and_then(|t| t.first_child()).and_downcast::<gtk::CheckButton>() {
+                        check.set_active(on);
                     }
                 }
                 None => {}
@@ -198,6 +315,33 @@ impl Browser {
                 b.fill();
             }
         });
+        let weak = Rc::downgrade(&b);
+        b.search.connect_search_changed(move |_| {
+            if let Some(b) = weak.upgrade() {
+                b.fill();
+            }
+        });
+        let weak = Rc::downgrade(&b);
+        b.search.connect_activate(move |_| {
+            // Enter opens the only folder left, as in a file manager.
+            let Some(b) = weak.upgrade() else { return };
+            let only = {
+                let s = b.state.borrow();
+                (s.shown.len() == 1 && s.shown[0].dir).then(|| (s.listing.as_ref().map(|l| l.path.clone()).unwrap_or_default(), s.shown[0].name.clone()))
+            };
+            if let Some((dir, name)) = only {
+                b.request(dir, Some(name));
+            }
+        });
+        for h in &b.headings {
+            let (weak, by) = (Rc::downgrade(&b), h.by);
+            h.button.connect_clicked(move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.sort_by(by);
+                }
+            });
+        }
+        b.show_sort();
         let weak = Rc::downgrade(&b);
         b.receive.connect_clicked(move |_| {
             let Some(b) = weak.upgrade() else { return };
@@ -227,7 +371,10 @@ impl Browser {
         });
 
         b.dialog.present(Some(parent));
-        b.request(String::new(), None);
+        // Where it was last for this PC, else home.
+        let last = ac_remote::config::ClientConfig::load().ok().and_then(|c| c.receive_last.get(host_key).cloned()).unwrap_or_default();
+        b.state.borrow_mut().from_last = !last.is_empty();
+        b.request(last, None);
         b
     }
 
@@ -278,7 +425,11 @@ impl Browser {
         let listing = match result {
             Ok(l) => l,
             Err(e) => {
-                if self.state.borrow().listing.is_some() {
+                let first = self.state.borrow().listing.is_none();
+                if first && std::mem::take(&mut self.state.borrow_mut().from_last) {
+                    // The folder it was in last is gone (or out of reach): home.
+                    self.request(String::new(), None);
+                } else if !first {
                     self.toasts.add_toast(adw::Toast::builder().title(glib::markup_escape_text(&e)).timeout(5).build());
                 } else {
                     self.status.set_icon_name(Some("dialog-warning-symbolic"));
@@ -303,18 +454,86 @@ impl Browser {
             0 => String::new(),
             n => format!("{n} more not shown"),
         });
+        self.remember(&listing.path);
+        let moved = self.state.borrow().listing.as_ref().is_some_and(|l| l.path != listing.path);
         {
             let mut s = self.state.borrow_mut();
             s.listing = Some(listing);
             s.picked.clear();
         }
+        // A search is for the folder it was typed in.
+        if moved && !self.search.text().is_empty() {
+            self.search.set_text("");
+        }
         self.fill();
+    }
+
+    /// The folder to open at next time, for this PC.
+    fn remember(&self, path: &str) {
+        let mut cfg = ac_remote::config::ClientConfig::load().unwrap_or_default();
+        if cfg.receive_last.get(&self.host_key).map(String::as_str) == Some(path) {
+            return;
+        }
+        cfg.receive_last.insert(self.host_key.clone(), path.to_string());
+        if let Err(e) = cfg.save() {
+            tracing::warn!("remembering the folder: {e:#}");
+        }
     }
 
     /// Back to "Go to…", once the dropdown's handler has returned.
     fn reset_places(&self) {
         let d = self.places.clone();
         glib::idle_add_local_once(move || d.set_selected(0));
+    }
+
+    fn sort_by(self: &Rc<Self>, by: SortBy) {
+        {
+            let mut s = self.state.borrow_mut();
+            if s.sort == by {
+                s.ascending = !s.ascending;
+            } else {
+                s.sort = by;
+                s.ascending = by.starts_ascending();
+            }
+        }
+        self.show_sort();
+        self.fill();
+    }
+
+    /// The arrow on the heading sorted by.
+    fn show_sort(&self) {
+        let (by, ascending) = {
+            let s = self.state.borrow();
+            (s.sort, s.ascending)
+        };
+        for h in &self.headings {
+            let on = h.by == by;
+            h.arrow.set_visible(on);
+            h.arrow.set_icon_name(Some(if ascending { "pan-up-symbolic" } else { "pan-down-symbolic" }));
+            h.label.set_css_classes(if on { &["caption-heading"] } else { &["caption-heading", "dim-label"] });
+            let order = match (h.by, ascending) {
+                (SortBy::Name, true) => "A to Z",
+                (SortBy::Name, false) => "Z to A",
+                (SortBy::Size, true) => "smallest first",
+                (SortBy::Size, false) => "largest first",
+                (SortBy::Modified, true) => "oldest first",
+                (SortBy::Modified, false) => "newest first",
+            };
+            let tip = if on { format!("Sorted by {}, {order}: click to reverse", h.title.to_lowercase()) } else { format!("Sort by {}", h.title.to_lowercase()) };
+            h.button.set_tooltip_text(Some(&tip));
+        }
+    }
+
+    fn pick(&self, name: &str, on: bool) {
+        {
+            let mut s = self.state.borrow_mut();
+            if on {
+                s.picked.insert(name.to_string());
+            } else {
+                s.picked.remove(name);
+            }
+        }
+        self.update_receive();
     }
 
     fn update_receive(&self) {
@@ -332,21 +551,28 @@ impl Browser {
             self.list.remove(&row);
         }
         let hidden = self.show_hidden.is_active();
+        let search = self.search.text().to_string();
         let shown: Vec<DirEntry> = {
-            let s = self.state.borrow();
-            s.listing.iter().flat_map(|l| l.entries.iter()).filter(|e| hidden || !e.hidden).cloned().collect()
+            let mut s = self.state.borrow_mut();
+            let visible: Vec<&DirEntry> = s.listing.iter().flat_map(|l| l.entries.iter()).filter(|e| hidden || !e.hidden).collect();
+            // Ticks on hidden files no longer shown don't count; those a
+            // search hides do.
+            let keep: BTreeSet<String> = visible.iter().map(|e| e.name.clone()).collect();
+            let mut shown: Vec<DirEntry> = visible.into_iter().filter(|e| matches(e, &search)).cloned().collect();
+            shown.sort_by(|a, b| compare(a, b, s.sort, s.ascending));
+            s.picked.retain(|n| keep.contains(n));
+            shown
         };
-        // Ticks on files no longer shown don't count.
-        self.state.borrow_mut().picked.retain(|n| shown.iter().any(|e| &e.name == n));
         for e in &shown {
             self.list.append(&self.row(e));
         }
         let empty = shown.is_empty();
         self.state.borrow_mut().shown = shown;
         if empty {
-            self.status.set_icon_name(Some("folder-symbolic"));
-            self.status.set_title("Nothing here");
-            self.status.set_description(None);
+            let searching = !search.trim().is_empty();
+            self.status.set_icon_name(Some(if searching { "edit-find-symbolic" } else { "folder-symbolic" }));
+            self.status.set_title(if searching { "No matches" } else { "Nothing here" });
+            self.status.set_description(searching.then(|| format!("Nothing in this folder is called “{}”", glib::markup_escape_text(search.trim()))).as_deref());
             self.stack.set_visible_child_name("status");
         } else {
             self.stack.set_visible_child_name("list");
@@ -356,47 +582,46 @@ impl Browser {
 
     fn row(self: &Rc<Self>, e: &DirEntry) -> gtk::ListBoxRow {
         let icon = gtk::Image::from_icon_name(if e.dir { "folder-symbolic" } else { "text-x-generic-symbolic" });
-        let name = gtk::Label::builder().label(&e.name).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        let name = gtk::Label::builder().label(&e.name).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).tooltip_text(&e.name).build();
         if e.hidden {
             name.add_css_class("dim-label");
         }
         let when = e
             .modified
             .and_then(|t| glib::DateTime::from_unix_local(t as i64).ok())
-            .and_then(|d| d.format("%e %b %Y").ok())
+            .and_then(|d| d.format("%e %b %Y  %H:%M").ok())
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        let detail = if e.dir { when } else { format!("{} · {when}", glib::format_size(e.size)) };
-        let detail = gtk::Label::builder().label(detail.trim_end_matches(" · ")).css_classes(["dim-label", "numeric"]).build();
+        let size = if e.dir { String::new() } else { glib::format_size(e.size).to_string() };
+        let size = gtk::Label::builder().label(size).xalign(1.0).css_classes(["dim-label", "numeric"]).build();
+        let when = gtk::Label::builder().label(when).xalign(1.0).css_classes(["dim-label", "numeric"]).build();
+        self.size_group.add_widget(&size);
+        self.date_group.add_widget(&when);
         let line = gtk::Box::builder().spacing(10).margin_top(4).margin_bottom(4).margin_start(4).margin_end(4).build();
         line.append(&icon);
         line.append(&name);
-        line.append(&detail);
-        {
-            // Folders can be ticked too: they come with everything in them.
-            let check = gtk::CheckButton::new();
-            check.set_tooltip_text(Some(if e.dir { "Receive this folder and everything in it" } else { "Receive this file" }));
-            check.update_property(&[gtk::accessible::Property::Label(&format!("Receive {}", e.name))]);
-            check.set_active(self.state.borrow().picked.contains(&e.name));
-            let file = e.name.clone();
-            let weak = Rc::downgrade(self);
-            check.connect_toggled(move |c| {
-                let Some(b) = weak.upgrade() else { return };
-                {
-                    let mut s = b.state.borrow_mut();
-                    if c.is_active() {
-                        s.picked.insert(file.clone());
-                    } else {
-                        s.picked.remove(&file);
-                    }
-                }
-                b.update_receive();
-            });
-            line.append(&check);
-        }
-        if e.dir {
-            line.append(&gtk::Image::from_icon_name("go-next-symbolic"));
-        }
+        line.append(&size);
+        line.append(&when);
+        // Folders can be ticked too: they come with everything in them.
+        let check = gtk::CheckButton::new();
+        check.set_tooltip_text(Some(if e.dir { "Receive this folder and everything in it" } else { "Receive this file" }));
+        check.update_property(&[gtk::accessible::Property::Label(&format!("Receive {}", e.name))]);
+        check.set_active(self.state.borrow().picked.contains(&e.name));
+        let file = e.name.clone();
+        let weak = Rc::downgrade(self);
+        check.connect_toggled(move |c| {
+            if let Some(b) = weak.upgrade() {
+                b.pick(&file, c.is_active());
+            }
+        });
+        let tail = gtk::Box::builder().spacing(6).build();
+        tail.append(&check);
+        let chevron = gtk::Image::from_icon_name("go-next-symbolic");
+        // Kept on files too, unseen, so the columns line up.
+        chevron.set_opacity(if e.dir { 1.0 } else { 0.0 });
+        tail.append(&chevron);
+        self.tail_group.add_widget(&tail);
+        line.append(&tail);
         gtk::ListBoxRow::builder().child(&line).activatable(true).build()
     }
 }
@@ -406,4 +631,36 @@ pub fn receive_dir() -> PathBuf {
     let chosen = ac_remote::config::ClientConfig::load().map(|c| c.receive_dir).unwrap_or_default();
     let chosen = chosen.trim();
     if chosen.is_empty() { ac_remote::files::downloads_dir() } else { PathBuf::from(chosen) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, dir: bool, size: u64, modified: u64) -> DirEntry {
+        DirEntry { name: name.into(), dir, hidden: false, size, modified: Some(modified) }
+    }
+
+    fn sorted(by: SortBy, ascending: bool) -> Vec<String> {
+        let mut v = vec![entry("b.txt", false, 10, 300), entry("Zeta", true, 0, 100), entry("a.txt", false, 99, 100), entry("alpha", true, 0, 500)];
+        v.sort_by(|a, b| compare(a, b, by, ascending));
+        v.into_iter().map(|e| e.name).collect()
+    }
+
+    #[test]
+    fn folders_stay_first_whatever_the_column() {
+        assert_eq!(sorted(SortBy::Name, true), ["alpha", "Zeta", "a.txt", "b.txt"]);
+        assert_eq!(sorted(SortBy::Name, false), ["Zeta", "alpha", "b.txt", "a.txt"]);
+        assert_eq!(sorted(SortBy::Size, false), ["Zeta", "alpha", "a.txt", "b.txt"]);
+        assert_eq!(sorted(SortBy::Modified, false), ["alpha", "Zeta", "b.txt", "a.txt"]);
+        assert_eq!(sorted(SortBy::Modified, true), ["Zeta", "alpha", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn search_ignores_case() {
+        let e = entry("Holiday Photos", true, 0, 0);
+        assert!(matches(&e, "photo"));
+        assert!(matches(&e, "  "));
+        assert!(!matches(&e, "video"));
+    }
 }

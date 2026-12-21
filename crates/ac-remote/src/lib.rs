@@ -19,6 +19,7 @@ pub mod pairing;
 pub mod playback;
 pub mod paths;
 pub mod proto;
+pub mod recent;
 pub mod resample;
 pub mod tls;
 pub mod transport;

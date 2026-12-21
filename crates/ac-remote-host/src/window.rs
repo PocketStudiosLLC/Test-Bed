@@ -35,7 +35,38 @@ impl Window {
     }
 }
 
-pub use imp::{focus, foreground, info, remove_leftover_stages};
+pub use imp::{focus, foreground, info, list, remove_leftover_stages};
+
+/// How long a folder may take to open in the file manager.
+const FOLDER_OPENS_IN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Opens folder `path` in the PC's file manager and says which window it
+/// opened in: a new one if one appears, else one already open titled after
+/// the folder (a file manager that reuses its window).
+pub fn open_folder(path: &str) -> Result<Window> {
+    let dir = std::path::Path::new(path);
+    anyhow::ensure!(dir.is_absolute() && dir.is_dir(), "{path} isn't a folder on this PC");
+    let before: Vec<u64> = list().unwrap_or_default().iter().map(|(w, _)| w.id).collect();
+    imp::open_in_file_manager(dir)?;
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+    let named = |w: &Window| !name.is_empty() && w.title.to_lowercase().contains(&name.to_lowercase());
+    let start = std::time::Instant::now();
+    while start.elapsed() < FOLDER_OPENS_IN {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let now = list().unwrap_or_default();
+        let new: Vec<&Window> = now.iter().map(|(w, _)| w).filter(|w| !before.contains(&w.id)).collect();
+        // Give its title a moment to become the folder's.
+        if let Some(w) = new.iter().find(|w| named(w)).or_else(|| new.first().filter(|_| start.elapsed().as_millis() > 1500)) {
+            return Ok((*w).clone());
+        }
+        if start.elapsed().as_secs() >= 3 {
+            if let Ok(front) = foreground().map_err(drop).and_then(|f| if named(&f) { Ok(f) } else { Err(()) }) {
+                return Ok(front);
+            }
+        }
+    }
+    anyhow::bail!("{name} opened, but no file manager window for it appeared")
+}
 
 /// Float as an external monitor: the window alone on a virtual monitor of its
 /// own (a headless Hyprland output the size of the window), which is what the
@@ -115,6 +146,13 @@ mod imp {
         /// 0 = not fullscreen (a number on recent Hyprland, a bool before).
         #[serde(default)]
         fullscreen: serde_json::Value,
+        /// 0 = focused last; -1 = never.
+        #[serde(default = "never", rename = "focusHistoryID")]
+        focus_history: i64,
+    }
+
+    fn never() -> i64 {
+        -1
     }
 
     fn is_fullscreen(v: &serde_json::Value) -> bool {
@@ -179,6 +217,39 @@ mod imp {
     /// The window `id`, if it is still open.
     pub fn info(id: u64) -> Option<Window> {
         client(id).and_then(to_window)
+    }
+
+    /// The open windows, focused last first, with the app each belongs to.
+    pub fn list() -> Result<Vec<(Window, String)>> {
+        let json = hyprctl(&["-j", "clients"])?;
+        let mut clients: Vec<HyprClient> = serde_json::from_slice(&json).context("parsing hyprctl clients")?;
+        clients.retain(|c| c.mapped && (!c.title.is_empty() || !c.class.is_empty()));
+        clients.sort_by_key(|c| if c.focus_history < 0 { i64::MAX } else { c.focus_history });
+        Ok(clients
+            .into_iter()
+            .filter_map(|c| {
+                let app = c.class.clone();
+                Some((to_window(c)?, app))
+            })
+            .collect())
+    }
+
+    pub fn open_in_file_manager(dir: &std::path::Path) -> Result<()> {
+        let quiet = |c: &mut std::process::Command| {
+            c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        };
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        quiet(&mut c);
+        let child = c.spawn().or_else(|_| {
+            let mut c = std::process::Command::new("gio");
+            c.arg("open").arg(dir);
+            quiet(&mut c);
+            c.spawn()
+        });
+        let mut child = child.context("opening the folder (is xdg-open installed?)")?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
 
     /// A monitor's size in the desktop layout's units (logical on Hyprland).
@@ -462,6 +533,61 @@ mod imp {
 
     pub fn info(id: u64) -> Option<Window> {
         describe(hwnd(id))
+    }
+
+    /// The program a window belongs to, by its file name ("firefox").
+    fn app_of(h: HWND) -> String {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid as *mut u32)) };
+        let Ok(p) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return String::new() };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+        let _ = unsafe { CloseHandle(p) };
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Windows on the taskbar, front first, with their programs.
+    pub fn list() -> Result<Vec<(Window, String)>> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::Graphics::Dwm::DWMWA_CLOAKED;
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowLongW, GW_OWNER, GWL_EXSTYLE, WS_EX_TOOLWINDOW};
+
+        unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+            let out = unsafe { &mut *(out.0 as *mut Vec<HWND>) };
+            out.push(h);
+            BOOL(1)
+        }
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut Vec<HWND> as isize)) }.context("listing windows")?;
+        Ok(all
+            .into_iter()
+            .filter(|&h| unsafe {
+                if !IsWindowVisible(h).as_bool() || is_shell(h) || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) {
+                    return false;
+                }
+                if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+                    return false;
+                }
+                let mut cloaked = 0u32;
+                let r = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+                r.is_err() || cloaked == 0
+            })
+            .filter_map(|h| describe(h).filter(|w| !w.title.is_empty()).map(|w| (w, app_of(h))))
+            .collect())
+    }
+
+    pub fn open_in_file_manager(dir: &std::path::Path) -> Result<()> {
+        let mut child = std::process::Command::new("explorer.exe").arg(dir).spawn().context("opening the folder in Explorer")?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
     }
 
     /// Windows can't make a monitor without a display driver: the window

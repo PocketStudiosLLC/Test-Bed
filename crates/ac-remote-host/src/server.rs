@@ -13,7 +13,7 @@ use ac_remote::net::{self, Conn};
 use ac_remote::pairing::{self, HostPairOutcome, PairingWindow};
 use ac_remote::files::Served;
 use ac_remote::proto::{FileHead, LinkReply, LinkRequest};
-use ac_remote::proto::{read_msg, write_msg, write_msg_extra, ClientMsg, ClipMsg, HostExtras, HostFeatures, HostMsg, Motion, DG_VIDEO_FLOAT};
+use ac_remote::proto::{read_msg, write_msg, write_msg_extra, ClientMsg, ClipMsg, HostExtras, HostFeatures, HostMsg, Motion, WindowEntry, DG_VIDEO_FLOAT};
 use ac_remote::transport::{self, ALPN_PAIR, ALPN_PROBE, ALPN_SESSION};
 use ac_remote::trust::{AuthorizedClient, AuthorizedClients, KnownHost, KnownHosts};
 use ac_remote::video::{fragment, fragment_tagged, FrameMeta};
@@ -402,7 +402,11 @@ impl Host {
             .map(|m| m.into_iter().map(|m| m.info).filter(|m| !crate::monitors::is_float_output(&m.name)).collect())
             .unwrap_or_default();
         let welcome = HostMsg::Welcome { version: ac_remote::PROTOCOL_VERSION, host_name: self.name.clone(), monitors };
-        let extras = (HostExtras { os: std::env::consts::OS.into() }, HostFeatures { float_window: true, sharp_text: true });
+        let extras = (
+            HostExtras { os: std::env::consts::OS.into() },
+            HostFeatures { float_window: true, sharp_text: true },
+            ac_remote::proto::HostMore { float_picker: true },
+        );
         write_msg_extra(&mut send, &welcome, &extras).await?;
 
         // One client at a time: a new connection from a paired client replaces
@@ -664,7 +668,29 @@ impl Host {
                                 f.keyframe.store(true, Ordering::Relaxed);
                             }
                         }
-                        ClientMsg::Float { window } => {
+                        ClientMsg::ListWindows => {
+                            let out_tx = out_tx.clone();
+                            tokio::spawn(async move {
+                                let found = tokio::task::spawn_blocking(|| {
+                                    let windows = crate::window::list().unwrap_or_else(|e| {
+                                        tracing::info!("listing windows: {e:#}");
+                                        Vec::new()
+                                    });
+                                    (windows, ac_remote::recent::folders(RECENT_FOLDERS))
+                                })
+                                .await;
+                                if let Ok((windows, folders)) = found {
+                                    let windows = windows.into_iter().map(|(w, app)| WindowEntry { id: w.id, title: w.title, app }).collect();
+                                    let _ = out_tx.send(HostMsg::Windows { windows, folders });
+                                }
+                            });
+                        }
+                        msg @ (ClientMsg::Float { .. } | ClientMsg::FloatFolder { .. }) => {
+                            let (window, folder) = match msg {
+                                ClientMsg::FloatFolder { path } => (None, Some(path)),
+                                ClientMsg::Float { window } => (window, None),
+                                _ => unreachable!(),
+                            };
                             stop_float(&float, &float_target);
                             put_back = None;
                             let previous = staged.lock().unwrap().take();
@@ -672,9 +698,13 @@ impl Host {
                             let streamed = host.session.lock().unwrap().as_ref().filter(|s| s.id == id).and_then(|s| s.stream.as_ref().map(|t| t.0.clone()));
                             let found = tokio::task::spawn_blocking(move || -> Result<(crate::window::Window, Option<crate::window::Stage>)> {
                                 drop(previous); // the window floated before goes home first
-                                let w = match window {
-                                    Some(id) => crate::window::info(id).ok_or_else(|| anyhow::anyhow!("the window closed")),
-                                    None => crate::window::foreground(),
+                                let w = match (window, folder) {
+                                    (_, Some(path)) => {
+                                        ac_remote::recent::note(&path);
+                                        crate::window::open_folder(&path)
+                                    }
+                                    (Some(id), None) => crate::window::info(id).ok_or_else(|| anyhow::anyhow!("the window closed")),
+                                    (None, None) => crate::window::foreground(),
                                 }?;
                                 // Best: a monitor of its own, where nothing covers it.
                                 match crate::window::stage(w.id) {
@@ -939,6 +969,9 @@ impl Host {
         }
     }
 }
+
+/// Float's picker shows this many recent folders.
+const RECENT_FOLDERS: usize = 30;
 
 /// Stops streaming the floated window, if one was.
 fn stop_float(float: &Mutex<Option<Arc<StreamControl>>>, target: &Mutex<Option<crate::input::Target>>) {

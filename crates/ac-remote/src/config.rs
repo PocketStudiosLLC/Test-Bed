@@ -72,6 +72,20 @@ pub struct ClientConfig {
     pub relay: String,
     /// Where files received from other PCs go. Empty = Downloads.
     pub receive_dir: String,
+    /// Receive files opens where it was last, per PC (by fingerprint).
+    pub receive_last: std::collections::BTreeMap<String, String>,
+    /// What's starred in Float's picker, per PC (by fingerprint).
+    pub float_stars: std::collections::BTreeMap<String, FloatStars>,
+}
+
+/// Starred in Float's picker: shown first.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(default)]
+pub struct FloatStars {
+    /// Apps, by [`crate::proto::WindowEntry::app`].
+    pub apps: Vec<String>,
+    /// Folders, by their path on the PC.
+    pub folders: Vec<String>,
 }
 
 impl Default for ClientConfig {
@@ -89,6 +103,8 @@ impl Default for ClientConfig {
             name: String::new(),
             relay: String::new(),
             receive_dir: String::new(),
+            receive_last: Default::default(),
+            float_stars: Default::default(),
         }
     }
 }
@@ -171,5 +187,19 @@ mod tests {
         assert_eq!((s.max_height, s.fps, s.bitrate_kbps, s.monitor.as_deref()), (Some(1080), Some(30), Some(20_000), Some("DP-1")));
         let bad = super::ClientConfig { resolution: "huge".into(), ..Default::default() };
         assert!(bad.stream_settings().max_height.is_none());
+    }
+
+    #[test]
+    fn per_pc_settings_round_trip() {
+        let mut c = super::ClientConfig::default();
+        c.receive_last.insert("ab:cd".into(), "/home/me/Pictures".into());
+        c.float_stars.insert("ab:cd".into(), super::FloatStars { apps: vec!["firefox".into()], folders: vec![r"C:\Users\me".into()] });
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: super::ClientConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.receive_last, c.receive_last);
+        assert_eq!(back.float_stars, c.float_stars);
+        // Files from before these settings still load.
+        let old: super::ClientConfig = toml::from_str("receive_dir = \"/tmp\"").unwrap();
+        assert!(old.receive_last.is_empty() && old.float_stars.is_empty());
     }
 }

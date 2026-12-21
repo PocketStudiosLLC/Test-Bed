@@ -5,6 +5,7 @@
 mod broadcast;
 #[cfg(unix)]
 mod dnd;
+mod float_picker;
 #[cfg(unix)]
 mod grid_layout;
 #[cfg(unix)]

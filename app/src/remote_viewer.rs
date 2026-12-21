@@ -112,6 +112,8 @@ struct State {
     float_supported: bool,
     /// Float asked for, not yet answered.
     float_pending: bool,
+    /// The host lists its windows and folders for Float's picker (2.10+).
+    float_picker: bool,
     /// The host takes Sharp text (Test Bed 2.6+).
     sharp_supported: bool,
     /// Sharp text as clicked; `None` until then, and it follows the route
@@ -164,6 +166,8 @@ pub struct Viewer {
     offload: bool,
     /// Receive files: the PC's folders, while open.
     browser: RefCell<Option<Rc<crate::remote_files::Browser>>>,
+    /// Float's picker, while open.
+    picker: RefCell<Option<Rc<crate::float_picker::Picker>>>,
     focus_button: gtk::ToggleButton,
     transfer: gtk::Label,
     /// The one viewer of several that gets the keyboard and mouse.
@@ -413,6 +417,7 @@ impl Viewer {
             remote_float: Cell::new(false),
             offload,
             browser: RefCell::default(),
+            picker: RefCell::default(),
             focus_button,
             transfer,
             selected: Cell::new(true),
@@ -461,7 +466,11 @@ impl Viewer {
             let weak = Rc::downgrade(&v);
             v.float_button.connect_clicked(move |_| {
                 if let Some(v) = weak.upgrade() {
-                    v.float_front();
+                    if v.state.borrow().float_picker {
+                        v.open_picker();
+                    } else {
+                        v.float_front();
+                    }
                 }
             });
         }
@@ -570,8 +579,9 @@ impl Viewer {
             && self.selected.get()
             && self.window.is_active()
             && !self.closed.get()
-            // Typing in Receive files stays on this PC.
+            // Typing in Receive files or Float's picker stays on this PC.
             && self.browser.borrow().is_none()
+            && self.picker.borrow().is_none()
     }
 
     /// Gives this viewer the keyboard and mouse, or takes them away.
@@ -672,7 +682,7 @@ impl Viewer {
                     self.show_status(&format!("Connecting to {}…", self.host.name), "");
                 }
             }
-            NetEvent::Connected { mut monitors, host_os, float_window, sharp_text, .. } => {
+            NetEvent::Connected { mut monitors, host_os, float_window, sharp_text, float_picker, .. } => {
                 tracing::info!("remote {}: connected ({})", self.host.name, host_os.as_deref().unwrap_or("os unknown"));
                 monitors.sort_by_key(|m| (m.y, m.x));
                 {
@@ -680,6 +690,7 @@ impl Viewer {
                     s.connected = true;
                     s.monitors = monitors;
                     s.float_supported = float_window;
+                    s.float_picker = float_window && float_picker;
                     s.float_pending = false;
                     s.sharp_supported = sharp_text;
                 }
@@ -809,6 +820,12 @@ impl Viewer {
                 }
             }
             NetEvent::Floating { window, title, width, height } => self.floating(window, &title, width, height),
+            NetEvent::Windows { windows, folders } => {
+                let picker = self.picker.borrow().clone();
+                if let Some(p) = picker {
+                    p.fill(windows, folders);
+                }
+            }
             NetEvent::FloatEnded { window, text } => {
                 let ours = self.float.borrow().as_ref().map(|f| f.id.get());
                 let pending = std::mem::take(&mut self.state.borrow_mut().float_pending);
@@ -838,7 +855,75 @@ impl Viewer {
             self.sharp_button.set_sensitive(false);
             self.task_manager_button.set_sensitive(false);
             self.float_button.set_sensitive(false);
+            let picker = self.picker.borrow_mut().take();
+            if let Some(p) = picker {
+                p.close();
+            }
         }
+    }
+
+    /// Float's picker: the PC's open apps and recent folders.
+    fn open_picker(self: &Rc<Self>) {
+        {
+            let s = self.state.borrow();
+            if !s.connected || !s.float_supported || s.float_pending || self.picker.borrow().is_some() {
+                return;
+            }
+        }
+        let refresh = {
+            let weak = Rc::downgrade(self);
+            Box::new(move || {
+                if let Some(v) = weak.upgrade() {
+                    v.send(ClientMsg::ListWindows);
+                }
+            })
+        };
+        let pick = {
+            let weak = Rc::downgrade(self);
+            Box::new(move |p: crate::float_picker::Pick| {
+                if let Some(v) = weak.upgrade() {
+                    v.float_pick(p);
+                }
+            })
+        };
+        let closed = {
+            let weak = Rc::downgrade(self);
+            Box::new(move || {
+                if let Some(v) = weak.upgrade() {
+                    v.picker.borrow_mut().take();
+                    v.update_grab();
+                    v.picture.grab_focus();
+                }
+            })
+        };
+        self.release_all();
+        let ask = crate::float_picker::Ask { refresh, pick, closed };
+        let p = crate::float_picker::Picker::open(&self.window, &self.host.name, &self.host.fingerprint, ask);
+        *self.picker.borrow_mut() = Some(p);
+        self.update_grab();
+    }
+
+    /// Floats what was picked in Float's picker.
+    fn float_pick(self: &Rc<Self>, pick: crate::float_picker::Pick) {
+        use crate::float_picker::Pick;
+        let (msg, text) = match pick {
+            Pick::Front => return self.float_front(),
+            Pick::Window { id, title } => (ClientMsg::Float { window: Some(id) }, format!("Floating {title}…")),
+            Pick::Folder(path) => {
+                let text = format!("Opening {path} to float it…");
+                (ClientMsg::FloatFolder { path }, text)
+            }
+        };
+        {
+            let s = self.state.borrow();
+            if !s.connected || !s.float_supported || s.float_pending {
+                return;
+            }
+        }
+        self.state.borrow_mut().float_pending = true;
+        self.remote_float.set(false);
+        self.send(msg);
+        self.flash(&text);
     }
 
     /// Floats the PC's window in front: the host streams it beside the
@@ -1084,7 +1169,7 @@ impl Viewer {
         // Keys held now would stay down on the PC while the dialog has them.
         self.release_all();
         let ask = crate::remote_files::Ask { list, take, closed };
-        let b = crate::remote_files::Browser::open(&self.window, &self.host.name, ask);
+        let b = crate::remote_files::Browser::open(&self.window, &self.host.name, &self.host.fingerprint, ask);
         *self.browser.borrow_mut() = Some(b);
         self.update_grab();
     }
@@ -1570,6 +1655,10 @@ impl Viewer {
         let browser = self.browser.borrow_mut().take();
         if let Some(b) = browser {
             b.close();
+        }
+        let picker = self.picker.borrow_mut().take();
+        if let Some(p) = picker {
+            p.close();
         }
         if self.state.borrow().connected {
             self.release_all();

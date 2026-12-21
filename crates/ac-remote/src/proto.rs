@@ -68,6 +68,22 @@ pub enum ClientMsg {
     /// a larger rate buffer), for the monitor and the floated window. Off
     /// until sent; sent again on every new session.
     SharpText { on: bool },
+    /// Test Bed 2.10+, to hosts whose [`HostMore`] says `float_picker`: what
+    /// Float could show. Answered with [`HostMsg::Windows`].
+    ListWindows,
+    /// Like `Float`, for folder `path` on the host: it opens there in the
+    /// host's file manager, and that window is floated. Answered like `Float`.
+    FloatFolder { path: String },
+}
+
+/// A window Float can show ([`HostMsg::Windows`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct WindowEntry {
+    pub id: u64,
+    pub title: String,
+    /// The app it belongs to: Hyprland's window class, or the program's
+    /// file name on Windows. What a star remembers.
+    pub app: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -86,6 +102,9 @@ pub enum HostMsg {
     /// The floated window can't be streamed (any more): closed, or never
     /// could. `window` is 0 when no window was found to float.
     FloatEnded { window: u64, text: String },
+    /// For [`ClientMsg::ListWindows`]: the open windows (front first) and
+    /// the folders used lately, newest first.
+    Windows { windows: Vec<WindowEntry>, folders: Vec<String> },
 }
 
 /// Written after `Welcome` in the same frame (Test Bed 2.4+). Older viewers
@@ -108,11 +127,26 @@ pub struct HostFeatures {
     pub sharp_text: bool,
 }
 
+/// Written after [`HostFeatures`] (Test Bed 2.10+), for the same reason:
+/// a struct that grew would no longer decode from an older host's bytes.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct HostMore {
+    /// It takes [`ClientMsg::ListWindows`] and [`ClientMsg::FloatFolder`].
+    pub float_picker: bool,
+}
+
 /// The extras a `Welcome` frame carries after the message: each part is
 /// `None`/default when an older host left it out.
 pub fn decode_welcome_extras(rest: &[u8]) -> (Option<HostExtras>, HostFeatures) {
-    let Ok((extras, rest)) = postcard::take_from_bytes::<HostExtras>(rest) else { return (None, HostFeatures::default()) };
-    (Some(extras), postcard::from_bytes(rest).unwrap_or_default())
+    let (extras, features, _) = decode_welcome_all(rest);
+    (extras, features)
+}
+
+/// [`decode_welcome_extras`] and the [`HostMore`] after them.
+pub fn decode_welcome_all(rest: &[u8]) -> (Option<HostExtras>, HostFeatures, HostMore) {
+    let Ok((extras, rest)) = postcard::take_from_bytes::<HostExtras>(rest) else { return (None, HostFeatures::default(), HostMore::default()) };
+    let Ok((features, rest)) = postcard::take_from_bytes::<HostFeatures>(rest) else { return (Some(extras), HostFeatures::default(), HostMore::default()) };
+    (Some(extras), features, postcard::from_bytes(rest).unwrap_or_default())
 }
 
 /// Maximum control message size; anything larger is a protocol error.
@@ -547,5 +581,21 @@ mod extras_tests {
         let (e, f) = decode_welcome_extras(&postcard::to_stdvec(&extras).unwrap());
         assert_eq!((e.unwrap().os.as_str(), f), ("linux", HostFeatures::default()));
         assert!(decode_welcome_extras(&[]).0.is_none());
+        // More after the features: older viewers stop before it.
+        let more = HostMore { float_picker: true };
+        let mut all = both.clone();
+        all.extend(postcard::to_stdvec(&more).unwrap());
+        assert_eq!(decode_welcome_extras(&all).1, features);
+        assert_eq!(decode_welcome_all(&all).2, more);
+        assert_eq!(decode_welcome_all(&both).2, HostMore::default());
+    }
+
+    #[test]
+    fn new_messages_keep_old_numbers() {
+        // Appended variants leave the ones before them where they were.
+        let b = postcard::to_stdvec(&ClientMsg::SharpText { on: true }).unwrap();
+        assert_eq!(b[0], 14);
+        let b = postcard::to_stdvec(&HostMsg::FloatEnded { window: 1, text: String::new() }).unwrap();
+        assert_eq!(b[0], 8);
     }
 }

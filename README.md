@@ -73,12 +73,24 @@ and starts input afresh. It also cuts short a wait between retries.
 screen). **Receive files** goes the other way: browse the PC's folders and tick
 files or whole folders (a folder comes with everything in it). They're copied
 to this PC's Downloads, or to the folder picked with **Change…** at the bottom
-of the dialog, which is remembered. The camera button saves
+of the dialog, which is remembered. It opens in the folder it showed last for
+that PC. The search box filters the folder shown by name (start typing
+anywhere in the dialog), and the **Name**, **Size** and **Modified** headings
+sort it: click one again to reverse it (Modified starts newest first). Folders
+stay above files. The camera button saves
 what the PC's screen shows now as a PNG in Pictures/Screenshots. The PC shows a notification
 for each file taken. The PC needs a Test Bed newer than 2.5 to share its files.
 
-**Float** takes the window in front on the PC (PowerShell full screen, say)
-and shows it in a window of its own on this PC, which tiles beside your other
+**Float** opens a picker with the PC's open apps on the left (the window in
+front first) and its recent folders on the right: folders from the PC's own
+recent-files history, and those browsed in Receive files or floated before.
+A folder opens in the PC's file manager, and that window floats. The star at
+the top right of an app's or folder's icon keeps it at the top, per PC (a
+starred app's windows go first; a starred folder stays listed when it's no
+longer recent). The picker needs Test Bed 2.10 or newer on the PC; with an
+older one, Float takes the window in front straight away.
+
+Float takes the chosen window (PowerShell full screen, say) and shows it in a window of its own on this PC, which tiles beside your other
 apps on Hyprland. On a Hyprland PC it works like an external monitor: the
 window moves alone onto a virtual monitor of its own (beside the PC's real
 screens, the size the window was), and the float window shows that monitor,
@@ -90,8 +102,7 @@ else. Keys and clicks in the float window focus that window on the PC. Using the
 window that was in front before. Hyprland's shortcuts stay with this PC in
 the float window. Its toolbar has Fullscreen, a camera button that saves
 just that window as a PNG in Pictures/Screenshots, and Close, which stops the
-stream (as closing the window does). Pressing **Float** again floats
-whatever is in front then instead. Floating needs a Test Bed newer than 2.5.3
+stream (as closing the window does). Floating something else replaces it. Floating needs a Test Bed newer than 2.5.3
 on the PC: Hyprland there, or Windows 10 1903 or later (a minimised window
 isn't captured until it's restored).
 

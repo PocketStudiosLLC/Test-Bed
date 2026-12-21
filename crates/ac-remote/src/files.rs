@@ -363,7 +363,16 @@ async fn answer_fetch(mut send: SendStream, req: FetchRequest) -> Result<Served>
     let refuse = |text: String| FetchReply::Refused { text };
     let served = match req {
         FetchRequest::List { dir, name } => {
-            let reply = match tokio::task::spawn_blocking(move || list_dir(&dir, name.as_deref())).await? {
+            let reply = match tokio::task::spawn_blocking(move || {
+                let l = list_dir(&dir, name.as_deref())?;
+                // Browsed into, not just opened at home: one for Float's picker.
+                if !dir.is_empty() {
+                    crate::recent::note(&l.path);
+                }
+                anyhow::Ok(l)
+            })
+            .await?
+            {
                 Ok(l) => FetchReply::Listing(l),
                 Err(e) => refuse(format!("{e:#}")),
             };
