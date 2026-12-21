@@ -1,0 +1,29 @@
+[package]
+name = "test-bed-ios"
+description = "Test Bed's iPhone helper: sign apps with a free Apple ID and install them over USB or Wi-Fi"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/PocketStudiosLLC/Test-Bed"
+
+[[bin]]
+name = "test-bed-ios"
+path = "src/main.rs"
+
+[dependencies]
+plume_core = { path = "../third_party/plume_core", features = ["tweaks"] }
+plume_utils = { path = "../third_party/plume_utils" }
+plume_store = { path = "../third_party/plume_store" }
+idevice.workspace = true
+plist.workspace = true
+tokio = { workspace = true, features = ["macros", "fs", "time"] }
+futures.workspace = true
+log.workspace = true
+env_logger.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+anyhow = "1.0"
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+dialoguer = "0.12"

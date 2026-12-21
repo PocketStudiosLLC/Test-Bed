@@ -1,0 +1,35 @@
+# iPhone support for Test Bed (optional add-on): cd packaging/arch-ios && makepkg -si
+# Builds the last *committed* state (git+file:// source), like packaging/arch.
+pkgname=test-bed-ios
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Test Bed add-on: sign iPhone apps with a free Apple ID and install them from Linux"
+url='https://github.com/PocketStudiosLLC/Test-Bed'
+arch=('x86_64' 'aarch64')
+# Apache-2.0 (Test Bed), MIT and MPL-2.0 (from Plume Impactor, ios/third_party)
+license=('Apache-2.0' 'MIT' 'MPL-2.0')
+depends=('usbmuxd' 'gcc-libs' 'glibc')
+optdepends=('test-bed: the iPhones… window in Test Bed')
+makedepends=('cargo' 'git')
+options=('!lto' '!debug')
+source=("test-bed::git+file://$(realpath "$startdir/../..")")
+sha256sums=('SKIP')
+
+prepare() {
+  cd test-bed/ios
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd test-bed/ios
+  CARGO_TARGET_DIR=target cargo build --frozen --release -p test-bed-ios
+}
+
+package() {
+  cd test-bed/ios
+  install -Dm755 target/release/test-bed-ios "$pkgdir/usr/bin/test-bed-ios"
+  install -Dm644 data/test-bed-ios-refresh.service "$pkgdir/usr/lib/systemd/user/test-bed-ios-refresh.service"
+  install -Dm644 data/test-bed-ios-refresh.timer "$pkgdir/usr/lib/systemd/user/test-bed-ios-refresh.timer"
+  install -Dm644 third_party/IMPACTOR-LICENSE "$pkgdir/usr/share/licenses/$pkgname/IMPACTOR-LICENSE"
+  install -Dm644 third_party/plume_core/LICENSE "$pkgdir/usr/share/licenses/$pkgname/MPL-2.0"
+}

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "app"]
+# iPhone support is optional add-on content with its own workspace.
+exclude = ["ios"]
 
 [workspace.package]
 version = "2.9.0"

@@ -276,6 +276,13 @@ New in 1.1 — **automation for Claude** (spec §9, Milestone 7):
 
 Not run yet: the 2-hour, 5-phone soak test from spec §9.
 
+## iPhones (optional add-on)
+
+**Menu › iPhones…** signs iPhone apps (`.ipa`) with your Apple ID (a free
+one works) and installs them over USB, and signs them again before their 7
+days run out. It needs the `test-bed-ios` add-on: see [`ios/`](ios/README.md).
+Mirroring and control of iPhones aren't there yet.
+
 ## Run
 
 ```sh

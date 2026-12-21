@@ -10,3 +10,11 @@
 # Android helper build output
 android-helper/build/
 android-helper/build-native/
+
+# iPhone add-on build output
+/ios/target/
+/packaging/arch-ios/src/
+/packaging/arch-ios/pkg/
+/packaging/arch-ios/test-bed/
+/packaging/arch-ios/*.pkg.tar.*
+

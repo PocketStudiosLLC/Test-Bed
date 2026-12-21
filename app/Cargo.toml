@@ -33,3 +33,5 @@ embed-resource = "3"
 ac-device.workspace = true
 ac-discovery.workspace = true
 ac-transfer.workspace = true
+serde_json = "1"
+chrono.workspace = true

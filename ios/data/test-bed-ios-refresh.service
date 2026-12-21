@@ -1,0 +1,6 @@
+[Unit]
+Description=Test Bed: sign iPhone apps again before their 7 days run out
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/test-bed-ios refresh --if-connected

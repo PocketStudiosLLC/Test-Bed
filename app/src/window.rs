@@ -245,6 +245,7 @@ pub fn build(
     let menu = gtk::gio::Menu::new();
     menu.append(Some("Preferences"), Some("win.preferences"));
     menu.append(Some("Add Device"), Some("win.pair"));
+    menu.append(Some("iPhones…"), Some("win.iphones"));
     menu.append(Some("Quit"), Some("win.quit"));
     let menu_button = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Main menu").build();
     menu_button.set_primary(true);
@@ -919,6 +920,15 @@ fn install_actions(app: &Rc<App>, gapp: &adw::Application) {
         }
     });
     app.window.add_action(&pair_direct);
+
+    let iphones = gtk::gio::SimpleAction::new("iphones", None);
+    let weak = Rc::downgrade(app);
+    iphones.connect_activate(move |_, _| {
+        if let Some(app) = weak.upgrade() {
+            crate::iphone::show(&app);
+        }
+    });
+    app.window.add_action(&iphones);
 
     let prefs = gtk::gio::SimpleAction::new("preferences", None);
     let weak = Rc::downgrade(app);
